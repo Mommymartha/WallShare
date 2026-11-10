@@ -24,6 +24,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.wallshare.app.MainActivity
 import com.wallshare.app.R
+import com.wallshare.app.WallShareApplication
+import com.wallshare.app.wallpaper.WallpaperWorker
+import io.github.jan.supabase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -58,6 +61,9 @@ class WallpaperLockService : Service() {
     private var wallpaperChangedReceiver: BroadcastReceiver? = null
     private val enforcementMutex = Mutex()
     private var pollingRunnable: Runnable? = null
+    private var pendingCheckCounter = 0
+    @Volatile
+    private var isCheckingPendingWallpapers = false
 
     @Volatile
     private var cachedHomeBitmap: android.graphics.Bitmap? = null
@@ -238,6 +244,7 @@ class WallpaperLockService : Service() {
         registerWallpaperChangedReceiver()
         startWallpaperIdPolling()
         checkWallpaperIntegrityOnStart()
+        checkForIncomingPendingWallpapers()
         Log.i(TAG, "WallpaperLockService created — 3-layer enforcer active (colors listener + broadcast + polling)")
     }
 
@@ -251,6 +258,7 @@ class WallpaperLockService : Service() {
         // Re-affirm foreground notification
         startServiceForeground()
         checkWallpaperIntegrityOnStart()
+        checkForIncomingPendingWallpapers()
 
         return START_STICKY
     }
@@ -431,9 +439,51 @@ class WallpaperLockService : Service() {
             if (whichChanged != 0) {
                 Log.w(TAG, "Polling detected wallpaper ID mismatch! sys(stored=$lastSysId, current=$curSysId) lock(stored=$lastLockId, current=$curLockId)")
                 enforceLockedWallpaper(whichChanged)
+            } else {
+                // When wallpaper matches, periodically check for incoming wallpaper requests from friends (every 3 seconds)
+                pendingCheckCounter++
+                if (pendingCheckCounter >= 3) {
+                    pendingCheckCounter = 0
+                    checkForIncomingPendingWallpapers()
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Error during wallpaper ID poll", e)
+        }
+    }
+
+    /**
+     * Actively fetches pending wallpaper requests from Supabase in the background.
+     * Ensures incoming wallpapers are delivered, applied, and locked even if FCM push
+     * was dropped, delayed, or restricted by the OS when the app is closed.
+     */
+    private fun checkForIncomingPendingWallpapers() {
+        if (isSelfUpdateActive() || isEnforcing || isCheckingPendingWallpapers) return
+        isCheckingPendingWallpapers = true
+        serviceScope.launch {
+            try {
+                val app = applicationContext as? WallShareApplication ?: return@launch
+                val container = app.container
+                val userId = container.supabase.auth.currentUserOrNull()?.id ?: return@launch
+
+                val pendingRequests = container.wallpaperRepository.getPendingRequests()
+                if (pendingRequests.isNotEmpty()) {
+                    Log.i(TAG, "Foreground service detected ${pendingRequests.size} pending wallpaper request(s) addressed to $userId")
+                    for (request in pendingRequests) {
+                        try {
+                            Log.i(TAG, "Background foreground service applying wallpaper request: ${request.id}")
+                            WallpaperWorker.executeWallpaperRequest(applicationContext, request.id)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed to apply wallpaper request ${request.id}", e)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // Network or session refresh errors in background polling are non-fatal
+                Log.d(TAG, "Periodic pending wallpaper check skipped (network/auth: ${e.message})")
+            } finally {
+                isCheckingPendingWallpapers = false
+            }
         }
     }
 

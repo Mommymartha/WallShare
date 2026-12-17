@@ -1,77 +1,88 @@
 # 🎨 WallShare
 
-WallShare is a modern, social Android application that lets friends securely share and apply wallpapers to each other's devices silently in the background. Built with Jetpack Compose, Supabase, Firebase Cloud Messaging, and WorkManager.
+WallShare is a social Android application (v2.0) that lets friends share and apply wallpapers to each other's Home and Lock screens automatically in the background, with optional password-protected **Forced Wallpaper Lock**, **Device Admin**, and **Settings Tamper Guard** controls. Built with Jetpack Compose, Supabase, Ktor OkHttp, Firebase Cloud Messaging, and WorkManager.
 
 ---
 
 ## ✨ Features
 
 ### 🔐 Authentication & Identity
-* **Google Sign-In:** One-tap sign-in using Android's modern Credential Manager API.
-* **Email & Password:** Traditional sign-up and sign-in option.
-* **Unique Handles:** Claim a unique username (e.g. `@username`) with case-insensitive search and conflict resolution.
-* **Seamless Session Management:** Persistent sessions with auto-refresh and one-tap sign-out.
+* **Google Sign-In:** One-tap sign-in using Android's Credential Manager API.
+* **Username & Password:** Create an account or sign in with username & password (`AuthRepository`).
+* **Unique Handles:** Claim a unique `@username` handle with live availability & conflict handling.
+* **Resilient Sessions:** Persistent auth via `SettingsSessionManager` with direct storage recovery in background workers and a confirmation dialog on sign-out.
+* **Sign-Out Lock:** Signing out is blocked in `MainActivity` while **Forced Wallpaper Lock** is active.
 
 ### 👥 Social & Friends System
-* **Live Search:** Instant username lookup with debounce.
-* **Friend Requests:** Send, accept, reject, or cancel pending requests.
-* **Mutual Request Auto-Accept:** Server-side atomic resolution if two users request each other simultaneously.
-* **Friend Management:** View your friends list and unfriend at any time.
+* **Live Search:** Instant username lookup.
+* **Friend Requests:** Send, accept, reject, or cancel pending requests (with atomic mutual-request handling).
+* **Friend Management:** View friends and unfriend at any time.
 
-### 🚀 Wallpaper Dispatch Engine
-* **Visual Picker:** Full-bleed image preview with high-resolution scaling.
-* **Multi-Recipient Dispatch:** Send to a single friend, select multiple friends, or hit **Select All** with one tap.
-* **Target Screen Selection:** Choose whether the wallpaper updates the **Home Screen**, **Lock Screen**, or **Both**.
+### 🚀 Multi-Friend Wallpaper Dispatch
+* **Visual Picker:** Full-bleed image preview before sending.
+* **Multi-Recipient Dispatch:** Send to one friend, multiple selected friends, or **Select All** concurrently with shared batch tracking.
+* **Target Screen Selection:** Send specifically to the **Home Screen**, **Lock Screen**, or **Both**.
 
-### ⚡ Bulletproof Background Updates
-* **Dual-Engine Delivery:**
-  1. **Instant Push (FCM):** High-priority FCM data messages wake the device and trigger an expedited WorkManager job (`WallpaperWorker`).
-  2. **Periodic Reconciler (`WallpaperPollWorker`):** Periodic WorkManager job (every 15 minutes) ensures wallpapers are never missed even if the device was offline or in deep doze.
-* **Reboot Resilience:** `BootReceiver` restarts periodic polling automatically after system reboot.
-* **OEM WakeLock Protection:** Acquires a partial wake lock during bitmap application to prevent vendor battery managers from killing the process before the OS writes the wallpaper to disk.
-* **Smart Notifications:** Displays friendly user-facing notifications showing who updated your wallpaper (`@friend updated your home screen! ✨`).
+### ⚡ Reliable Background Delivery
+* **Multi-Channel Wakeup:**
+  1. **FCM High-Priority Data Push:** Dispatched via the `send-wallpaper-push` Deno Edge Function (both database webhook and direct client trigger in `WallpaperRepository.sendWallpaper`) to wake `WallShareMessagingService` for immediate execution (with an expedited `WallpaperWorker` fallback).
+  2. **Supabase Realtime Broadcast & Polling (`WallpaperLockService`):** Live OkHttp WebSocket channel (`wallpaper_inbox_<userId>`) plus `postgres_changes` fallback, 8s foreground-service background check, and screen-wake (`SCREEN_ON` / `USER_PRESENT`) checks.
+  3. **Periodic Reconciler (`WallpaperPollWorker`):** 15-minute WorkManager fallback that catches any missed updates after offline periods or deep Doze.
+* **Reboot & Wake Resilience:** `BootReceiver` reschedules periodic polling; partial `WakeLock`s guard downloads and `WallpaperManager.setBitmap()` calls.
+* **Smart Notifications:** Displays deduplicated per-request notifications showing who updated which screen (or if updates are paused).
 
-### 🖼️ Wallpaper History & Gallery Downloads
-* **History Feed:** Browse your last **16 received wallpapers** in a dedicated History tab.
-* **Download to Gallery:** Save any received wallpaper directly to your device's photo gallery (`Pictures/WallShare`) via Android's `MediaStore` API.
-* **Re-Apply Wallpapers:** Re-apply any wallpaper from your history back to your Home or Lock screen.
-* **Full-Screen Viewer:** Tap any wallpaper for a full-resolution modal preview.
+### 🛡️ Wallpaper Lock & Anti-Tamper Protection (All Optional & Composable)
+* **Password-Protected Forced Wallpaper Lock (`WallpaperLockService` + `WallpaperLockVault`):**
+  * Uses a salted SHA-256 **security password** (minimum 4 characters, stored in `EncryptedSharedPreferences`).
+  * Auto-applies the latest friend-sent Home & Lock wallpapers when activated (`WallpaperCatchupHelper.applyLatestFriendWallpapersForLock`) and backs them up in an encrypted-metadata local vault.
+  * Detects manual wallpaper changes across 3 layers (`OnColorsChangedListener`, `ACTION_WALLPAPER_CHANGED`, and 1s `WallpaperManager` ID polling) and reverts unauthorized edits while seamlessly allowing incoming WallShare wallpapers (`runWithIncomingWallpaperLock`).
+  * Resilient self-revival via `WallpaperLockReviverReceiver` (`USER_PRESENT`, `AlarmManager`, and `WorkManager` fallback).
+* **Device Admin Protection (`WallShareDeviceAdminReceiver` & `DeviceAdminHelper`):**
+  * Optional and independent of Wallpaper Lock — prevents app uninstallation and force-stopping from Android Settings.
+* **Settings Tamper Guard (`WallShareSettingsGuardService` & `SettingsGuardHelper`):**
+  * Optional parental-control `AccessibilityService` (+ optional `SYSTEM_ALERT_WINDOW` overlay) that intercepts Android Settings / Package Installer attempts to deactivate an active Device Admin, open WallShare App Info (Force Stop / Uninstall / Clear Data), uninstall WallShare, or disable the Accessibility guard — immediately closes Settings via `HOME` and shows a password overlay to either disable that setting directly or open WallShare.
+* **One-Tap All Protections Toggle:** Enable or disable Wallpaper Lock, Device Admin, and Settings Tamper Guard together with a single password entry inside `WallpaperSettingsSheet`.
 
-### 🛡️ Storage Safety & Auto-Pruning
-* **Strict Supabase Bound:** To prevent storage overflow on Supabase's free tier, the app maintains at most 16 wallpapers per user. Any older wallpaper (17th+) is automatically deleted from both **Supabase Storage** and the database.
-* **Zero Redundant Downloads:** Downloaded wallpapers are cached in app-internal storage for instant offline viewing in the History tab.
+### 🖼️ Wallpaper History (Received & Sent)
+* **Received & Sent Tabs:**
+  * **Received:** Browse your latest **16** received wallpapers, cached locally for instant offline loading.
+  * **Sent:** Browse all unpruned wallpapers you sent, grouped per send batch so multi-friend dispatches appear as a single card (`To @friend1, @friend2, ...`) with combined status badges (`Applied`, `2/3 Applied`, `Sent`, `Applying...`, `Failed`, `Expired`) and a per-recipient breakdown in the full-screen preview.
+* **Download & Re-Apply:** Export any wallpaper to your gallery (`Pictures/WallShare`) via `MediaStore`, or re-apply it to Home, Lock, or Both screens.
 
-### ⚙️ User Preferences & Controls
-* **Selective Auto-Apply:** Toggle automatic updates independently for Home Screen and Lock Screen.
-* **Paused Mode:** If auto-apply is turned off for a screen, wallpapers still arrive safely in your History feed without disturbing your current wallpaper.
-* **Battery Optimization Helper:** Quick shortcut to exempt WallShare from vendor battery restrictions.
+### ⚙️ User Preferences & Storage Pruning
+* **Selective Auto-Apply:** Toggle incoming updates independently for Home Screen and Lock Screen.
+* **Auto-Pruning (`WallpaperRepository.pruneOldWallpapers`):** Keeps at most `16` received rows & Storage objects per receiver to avoid Supabase Storage bloat.
+* **Battery Optimization Prompt:** Quick prompt on launch to exempt WallShare from aggressive vendor battery optimizations.
 
 ---
 
-## 🏗️ Architecture & Flow
+## 🏗️ Architecture & Delivery Flow
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Alice as Sender (Alice)
     participant ClientA as Alice's WallShare App
-    participant Supabase as Supabase (Storage & DB)
-    participant EdgeFunc as Supabase Edge Function
+    participant Supabase as Supabase (Storage, DB, Realtime)
+    participant EdgeFunc as Edge Function (send-wallpaper-push)
     participant FCM as Firebase Cloud Messaging
-    participant ClientB as Bob's WallShare App (Background)
+    participant ClientB as Bob's WallShare App
     actor Bob as Receiver (Bob)
 
-    Alice->>ClientA: Pick image & select Bob (@bob)
-    ClientA->>Supabase: 1. Upload image to private storage
-    ClientA->>Supabase: 2. RPC send_wallpaper()
-    Supabase->>EdgeFunc: 3. Trigger webhook (new request)
-    EdgeFunc->>FCM: 4. Send high-priority data push (requestId)
+    Alice->>ClientA: Pick image & select recipients
+    ClientA->>Supabase: 1. Upload image to private bucket & cache locally
+    ClientA->>Supabase: 2. RPC send_wallpaper() -> PENDING row
+    par Redundant Instant Triggers
+        ClientA->>EdgeFunc: 3a. Invoke send-wallpaper-push
+        Supabase->>EdgeFunc: 3b. DB webhook trigger
+        ClientA->>Supabase: 3c. Realtime Broadcast (wallpaper_inbox_bob)
+    end
+    EdgeFunc->>FCM: 4. High-priority data message (request_id)
     FCM->>ClientB: 5. Wake device via WallShareMessagingService
-    ClientB->>Supabase: 6. Authenticated fetch & verify request
-    ClientB->>Supabase: 7. Download image bytes
-    ClientB->>ClientB: 8. Cache locally & apply via WallpaperManager
-    ClientB->>Supabase: 9. Mark COMPLETED & prune 17th+ old wallpapers
-    ClientB->>Bob: 10. Display notification: "@alice updated your wallpaper! 🌟"
+    ClientB->>Supabase: 6. Verify session, fetch active request & download bytes
+    ClientB->>ClientB: 7. Update Lock Vault & apply via WallpaperManager
+    ClientB->>Supabase: 8. Mark COMPLETED & batch-prune 17th+ old wallpapers
+    ClientB->>Bob: 9. Show notification ("New wallpaper from @alice!")
 ```
 
 ---
@@ -80,15 +91,16 @@ sequenceDiagram
 
 | Layer | Technology |
 | :--- | :--- |
-| **Language** | Kotlin 2.0 (Kotlin Serialization, Coroutines, Flow) |
-| **UI Framework** | Jetpack Compose + Material 3 (Rich Cyberpunk Dark Theme) |
-| **Architecture** | MVVM + Repository Pattern + Clean Dependency Injection (`AppContainer`) |
-| **Backend & Database** | [Supabase](https://supabase.com/) (PostgreSQL with RLS, Auth, Private Storage, Edge Functions) |
+| **Language** | Kotlin `2.0.21` (Coroutines, Flow, Kotlinx Serialization) |
+| **UI Framework** | Jetpack Compose + Material 3 (Dark Theme) |
+| **Architecture** | MVVM + Repository Pattern + `AppContainer` DI |
+| **Backend & Realtime** | [Supabase](https://supabase.com/) (`supabase-kt 3.0.3`: Auth, Postgrest, Storage, Realtime) + Deno Edge Functions |
+| **Networking** | Ktor `3.0.2` (`ktor-client-okhttp` for WebSockets & HTTP) |
 | **Push Notifications** | Firebase Cloud Messaging (FCM HTTP v1 API) |
-| **Background Processing** | Android WorkManager (Expedited CoroutineWorkers + Periodic Sync) |
-| **Image Loading** | Coil (Compose Image Loader) |
-| **Authentication** | Android Credential Manager (Google ID Token) + Supabase Auth |
-| **Local Storage** | Android `MediaStore` (Gallery export) + App-internal cache |
+| **Background Execution** | Android WorkManager (Expedited + 15m Periodic Sync) + Foreground Service + Accessibility Service |
+| **Security** | `EncryptedSharedPreferences` (`security-crypto`), salted SHA-256 passwords, `DevicePolicyManager` |
+| **Image Loading & Export** | Coil Compose + Android `MediaStore` |
+| **Authentication** | Android Credential Manager (Google ID Token) + Username/Password Auth |
 
 ---
 
@@ -96,33 +108,46 @@ sequenceDiagram
 
 ```text
 WallShare/
-├── app/src/main/
-│   ├── AndroidManifest.xml
-│   ├── java/com/wallshare/app/
-│   │   ├── MainActivity.kt                  # Root host, bottom navigation, auth state listener
-│   │   ├── AppContainer.kt                  # Dependency injection container
-│   │   ├── WallShareApplication.kt          # App startup & background worker initialization
-│   │   ├── auth/                            # Authentication repository and ViewModel
-│   │   ├── data/                            # Supabase client provider and shared models
-│   │   ├── friends/                         # Friends repository, ViewModel, and data classes
-│   │   ├── notifications/                   # FCM messaging service, DeviceRepository, BootReceiver
-│   │   ├── wallpaper/
-│   │   │   ├── WallpaperModels.kt           # WallpaperRequestRow, WallpaperHistoryItem, targets
-│   │   │   ├── WallpaperRepository.kt       # Supabase RPCs, history queries, and auto-pruning
-│   │   │   ├── WallpaperViewModel.kt        # Multi-friend send logic and UI state
-│   │   │   ├── WallpaperWorker.kt           # Expedited background worker for applying wallpapers
-│   │   │   ├── WallpaperPollWorker.kt       # 15-minute periodic poll reconciler
-│   │   │   ├── WallpaperHistoryViewModel.kt # History feed, gallery downloads, and re-applying
-│   │   │   ├── WallpaperStorageHelper.kt    # MediaStore gallery export and internal disk cache
-│   │   │   └── WallpaperPreferences.kt      # Encrypted user preferences for auto-apply
-│   │   └── ui/
-│   │       ├── components/                  # WallpaperSettingsSheet, FriendListItem, RequestItems
-│   │       ├── screens/                     # LoginScreen, UsernameScreen, FriendsScreen, SendWallpaperScreen, WallpaperHistoryScreen
-│   │       └── theme/                       # Colors, typography, shapes, and Cyberpunk dark theme
-│   └── res/                                 # Drawables, mipmaps, and XML configurations
-├── supabase/
-│   └── functions/
-│       └── send-wallpaper-push/             # Deno Edge Function dispatching FCM pushes
+├── app/
+│   ├── build.gradle.kts                             # App config (versionCode 2 / 2.0, BuildConfig, optional signing)
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── java/com/wallshare/app/
+│       │   ├── MainActivity.kt                      # Compose root, auth routing, sign-out lock, foreground catch-up
+│       │   ├── AppContainer.kt                      # Dependency injection container
+│       │   ├── WallShareApplication.kt              # App startup, WorkManager schedule, Lock Service restore
+│       │   ├── auth/                                # AuthRepository & AuthViewModel
+│       │   ├── data/                                # SupabaseClientProvider & shared models
+│       │   ├── friends/                             # FriendsRepository, FriendsViewModel
+│       │   ├── notifications/                       # WallShareMessagingService, DeviceRepository, BootReceiver
+│       │   ├── ui/
+│       │   │   ├── components/                      # WallpaperSettingsSheet, FriendListItem, RequestItems
+│       │   │   ├── screens/                         # Login, Username, Friends, SendWallpaper, WallpaperHistory
+│       │   │   └── theme/                           # Dark theme colors & typography
+│       │   └── wallpaper/
+│       │       ├── WallpaperModels.kt               # Request rows, history & SentRecipientStatus models
+│       │       ├── WallpaperRepository.kt           # RPCs, push/broadcast notify, Received/Sent history, batching
+│       │       ├── WallpaperViewModel.kt            # Multi-friend send & batch ID dispatch
+│       │       ├── WallpaperWorker.kt               # Background wallpaper executor & session recovery
+│       │       ├── WallpaperPollWorker.kt           # 15-minute periodic reconciler
+│       │       ├── WallpaperCatchupHelper.kt        # Startup/lock-activation catch-up applier
+│       │       ├── WallpaperHistoryViewModel.kt     # Received/Sent tabs, gallery export, re-apply, cache sync
+│       │       ├── WallpaperStorageHelper.kt        # MediaStore export, disk cache, SHA-256 deduplication
+│       │       ├── WallpaperPreferences.kt          # Auto-apply & last-applied wallpaper preferences
+│       │       └── lock/
+│       │           ├── WallpaperLockService.kt      # 3-layer wallpaper lock FGS + Realtime Broadcast
+│       │           ├── WallpaperLockVault.kt        # Encrypted vault, password hashing, backed-up wallpapers
+│       │           ├── WallpaperLockReviverReceiver.kt # Service resurrection & WorkManager fallback
+│       │           ├── DeviceAdminHelper.kt         # DevicePolicyManager helpers
+│       │           ├── WallShareDeviceAdminReceiver.kt # Anti-uninstall / force-stop admin receiver
+│       │           ├── SettingsGuardHelper.kt       # Accessibility & overlay permission checks/intents
+│       │           ├── WallShareSettingsGuardService.kt # Optional AccessibilitySettings tamper guard & overlay
+│       │           └── ui/WallpaperLockDialogs.kt   # Password create & verify dialogs
+│       └── res/xml/
+│           ├── device_admin.xml                     # Device Admin policy metadata
+│           └── settings_guard_accessibility.xml     # Accessibility service configuration
+├── gradle/libs.versions.toml                        # Centralized dependency versions
+├── supabase/functions/send-wallpaper-push/          # Deno Edge Function for FCM HTTP v1 pushes
 └── README.md
 ```
 
@@ -132,54 +157,45 @@ WallShare/
 
 ### 1. Prerequisites
 * **Android Studio:** Ladybug (2024.2.1) or newer.
-* **JDK:** Version 17+.
-* **Supabase Account:** Free project with Auth, Storage, and Database enabled.
-* **Firebase Account:** Project with Firebase Cloud Messaging (FCM) enabled.
+* **JDK:** 17+.
+* **Supabase Project:** Auth, PostgreSQL (with RLS), private `wallpapers` Storage bucket, and Edge Functions.
+* **Firebase Project:** Firebase Cloud Messaging (FCM) enabled.
 
 ### 2. Configuration (`local.properties`)
-Create or edit `local.properties` in the project root (never commit this file to version control):
+Edit `local.properties` in the project root (gitignored — never commit secrets):
 
 ```properties
-sdk.dir=C\:\\AndroidSDK # (or your OS SDK path)
+sdk.dir=C\:\\AndroidSDK
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_ANON_KEY=your_supabase_anon_key
 GOOGLE_WEB_CLIENT_ID=your_google_web_client_id.apps.googleusercontent.com
+
+# Optional: enables one-command ./gradlew assembleRelease signing
+RELEASE_STORE_FILE=path/to/your/release-keystore
+RELEASE_STORE_PASSWORD=your_store_password
+RELEASE_KEY_ALIAS=key0
+RELEASE_KEY_PASSWORD=your_key_password
 ```
 
 ### 3. Add Firebase Configuration
-Download `google-services.json` from your Firebase Console and place it in the `app/` directory:
-```text
-WallShare/app/google-services.json
-```
+Place your Firebase `google-services.json` in `app/google-services.json`.
 
 ### 4. Supabase Setup
-1. **Database Tables:**
-   - `profiles` (`id`, `username`, `display_name`, `created_at`)
-   - `devices` (`id`, `user_id`, `push_token`, `platform`, `updated_at`)
-   - `friend_requests` (`id`, `sender_id`, `receiver_id`, `status`, `created_at`)
-   - `friendships` (`id`, `user_id_1`, `user_id_2`, `created_at`)
-   - `wallpaper_requests` (`id`, `sender_id`, `receiver_id`, `image_path`, `target`, `status`, `created_at`)
-2. **Storage:**
-   - Create a private bucket named **`wallpapers`**.
-3. **Edge Function:**
-   - Deploy `send-wallpaper-push` located under `supabase/functions/send-wallpaper-push/`.
-   - Set environment secrets in Supabase:
-     ```bash
-     supabase secrets set FIREBASE_SERVICE_ACCOUNT_JSON='{"type":"service_account",...}'
-     ```
+1. **Tables:** `profiles`, `devices`, `friend_requests`, `friendships`, `wallpaper_requests`.
+2. **Storage:** Private bucket named **`wallpapers`** (allowing sender/receiver access).
+3. **Edge Function:** Deploy `supabase/functions/send-wallpaper-push/` and set secret:
+   ```bash
+   supabase secrets set FIREBASE_SERVICE_ACCOUNT_JSON='{"type":"service_account",...}'
+   ```
 
 ### 5. Build and Run
-Open the repository in Android Studio, let Gradle sync, and run on a physical device or emulator running API 26+ (API 34/35 recommended).
-
 ```bash
-# To compile and verify without IDE:
+# Compile Kotlin
 ./gradlew compileDebugKotlin
 
-# To package an installable debug APK:
+# Build Debug APK
 ./gradlew assembleDebug
+
+# Build Signed Release APK (once RELEASE_* properties are configured, or via Android Studio)
+./gradlew assembleRelease
 ```
-
----
-
-## 📄 License
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.

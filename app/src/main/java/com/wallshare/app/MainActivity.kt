@@ -283,15 +283,25 @@ private fun WallShareRoot() {
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedButton(
-                    onClick = {
-                        authViewModel.onSignOut()
-                    },
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, DarkSurfaceVariant)
-                ) {
-                    Text("Sign out")
+                val isLockActiveOnError by container.wallpaperLockVault.isLockActiveFlow.collectAsStateWithLifecycle()
+                if (!isLockActiveOnError) {
+                    OutlinedButton(
+                        onClick = {
+                            authViewModel.onSignOut()
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextSecondary),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, DarkSurfaceVariant)
+                    ) {
+                        Text("Sign out")
+                    }
+                } else {
+                    Text(
+                        text = "Sign out is disabled while Wallpaper Lock is active.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AccentPrimary,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }
@@ -332,6 +342,10 @@ private fun SignedInHome(
     var showSignOutDialog by remember {
         mutableStateOf(false)
     }
+    var showSignOutBlockedDialog by remember {
+        mutableStateOf(false)
+    }
+    val isLockActive by container.wallpaperLockVault.isLockActiveFlow.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier.fillMaxSize().systemBarsPadding()
@@ -360,7 +374,13 @@ private fun SignedInHome(
                 )
             }
 
-            IconButton(onClick = { showSignOutDialog = true }) {
+            IconButton(onClick = {
+                if (isLockActive) {
+                    showSignOutBlockedDialog = true
+                } else {
+                    showSignOutDialog = true
+                }
+            }) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.Logout,
                     contentDescription = "Sign out",
@@ -530,7 +550,11 @@ private fun SignedInHome(
                     Button(
                         onClick = {
                             showSignOutDialog = false
-                            onSignOut()
+                            if (container.wallpaperLockVault.isLockActive()) {
+                                showSignOutBlockedDialog = true
+                            } else {
+                                onSignOut()
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = ErrorRed),
                         shape = RoundedCornerShape(12.dp)
@@ -544,6 +568,52 @@ private fun SignedInHome(
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("Cancel", color = TextSecondary)
+                    }
+                }
+            )
+        }
+
+        if (showSignOutBlockedDialog) {
+            AlertDialog(
+                onDismissRequest = { showSignOutBlockedDialog = false },
+                shape = RoundedCornerShape(24.dp),
+                containerColor = DarkSurface,
+                title = {
+                    Text(
+                        text = "Sign out locked",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "You cannot sign out while Forced Wallpaper Lock is active. Turn off Wallpaper Lock in Settings first.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showSignOutBlockedDialog = false
+                            showSettingsSheet = true
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentPrimary,
+                            contentColor = DarkBackground
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Open Settings", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showSignOutBlockedDialog = false },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("OK", color = TextSecondary)
                     }
                 }
             )

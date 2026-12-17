@@ -2,19 +2,16 @@ package com.wallshare.app.wallpaper.lock.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,28 +19,54 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.wallshare.app.ui.theme.*
 
 /**
- * Dialog for creating and confirming a new 4-digit PIN when activating Forced Wallpaper Lock.
+ * Dialog for creating and confirming a security password (min 4 characters)
+ * for Forced Wallpaper Lock and/or optional Settings Tamper Guard.
  */
 @Composable
-fun PinCreateDialog(
+fun PasswordCreateDialog(
+    title: String = "Create Security Password",
+    description: String = "Choose a password (at least 4 characters) to protect your wallpaper and security settings.",
+    confirmButtonText: String = "Enable",
     onDismiss: () -> Unit,
-    onPinCreated: (String) -> Unit
+    onPasswordCreated: (String) -> Unit,
 ) {
-    var step by remember { mutableStateOf(1) } // 1 = Create, 2 = Confirm
-    var firstPin by remember { mutableStateOf("") }
-    var confirmPin by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var showConfirmPassword by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val primaryFocus = remember { FocusRequester() }
+    val confirmFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        primaryFocus.requestFocus()
+    }
+
+    fun submit() {
+        when {
+            password.length < 4 -> {
+                errorMessage = "Password must be at least 4 characters."
+            }
+            password != confirmPassword -> {
+                errorMessage = "Passwords do not match. Please try again."
+            }
+            else -> {
+                onPasswordCreated(password)
+            }
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -59,7 +82,6 @@ fun PinCreateDialog(
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Header Icon
                 Box(
                     modifier = Modifier
                         .size(56.dp)
@@ -78,56 +100,88 @@ fun PinCreateDialog(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
-                    text = if (step == 1) "Create Security PIN" else "Confirm Security PIN",
+                    text = title,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = TextPrimary
+                    color = TextPrimary,
+                    textAlign = TextAlign.Center
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                    text = if (step == 1)
-                        "Enter a 4-digit PIN to lock your wallpaper. You'll need this PIN to unlock it later."
-                    else
-                        "Re-enter the 4-digit PIN to confirm.",
+                    text = description,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(20.dp))
 
-                // 4-Digit Input
-                val currentPin = if (step == 1) firstPin else confirmPin
-                PinInputBox(
-                    pin = currentPin,
-                    isError = errorMessage != null,
-                    onPinChange = { updated ->
-                        if (updated.length <= 4 && updated.all { it.isDigit() }) {
-                            errorMessage = null
-                            if (step == 1) {
-                                firstPin = updated
-                                if (updated.length == 4) {
-                                    // Move to step 2 after brief moment
-                                    step = 2
-                                    confirmPin = ""
-                                }
-                            } else {
-                                confirmPin = updated
-                                if (updated.length == 4) {
-                                    if (updated == firstPin) {
-                                        onPinCreated(firstPin)
-                                    } else {
-                                        errorMessage = "PINs do not match. Please try again."
-                                        confirmPin = ""
-                                        step = 1
-                                        firstPin = ""
-                                    }
-                                }
-                            }
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        errorMessage = null
+                    },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    isError = errorMessage != null && password.length < 4,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Next
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onNext = { confirmFocus.requestFocus() }
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showPassword) "Hide password" else "Show password",
+                                tint = TextSecondary
+                            )
                         }
-                    }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(primaryFocus)
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = confirmPassword,
+                    onValueChange = {
+                        confirmPassword = it
+                        errorMessage = null
+                    },
+                    label = { Text("Confirm Password") },
+                    singleLine = true,
+                    isError = errorMessage != null && password != confirmPassword,
+                    visualTransformation = if (showConfirmPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { submit() }
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { showConfirmPassword = !showConfirmPassword }) {
+                            Icon(
+                                imageVector = if (showConfirmPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showConfirmPassword) "Hide password" else "Show password",
+                                tint = TextSecondary
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(confirmFocus)
                 )
 
                 AnimatedVisibility(visible = errorMessage != null) {
@@ -140,9 +194,8 @@ fun PinCreateDialog(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
-                // Actions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -156,20 +209,17 @@ fun PinCreateDialog(
                         Text("Cancel")
                     }
 
-                    if (step == 2) {
-                        Button(
-                            onClick = {
-                                step = 1
-                                firstPin = ""
-                                confirmPin = ""
-                                errorMessage = null
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = DarkSurfaceVariant)
-                        ) {
-                            Text("Back", color = TextPrimary)
-                        }
+                    Button(
+                        onClick = { submit() },
+                        enabled = password.isNotEmpty() && confirmPassword.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentPrimary,
+                            contentColor = DarkBackground
+                        )
+                    ) {
+                        Text(confirmButtonText, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -178,16 +228,36 @@ fun PinCreateDialog(
 }
 
 /**
- * Dialog for verifying the 4-digit PIN when the user attempts to toggle OFF the wallpaper lock.
+ * Dialog for verifying the security password before disabling protected features.
  */
 @Composable
-fun PinVerifyDialog(
+fun PasswordVerifyDialog(
+    title: String = "Unlock Wallpaper",
+    description: String = "Enter your security password to turn off protection.",
+    confirmButtonText: String = "Unlock",
     onDismiss: () -> Unit,
-    onVerifyPin: (String) -> Boolean,
-    onSuccess: () -> Unit
+    onVerifyPassword: (String) -> Boolean,
+    onSuccess: () -> Unit,
 ) {
-    var enteredPin by remember { mutableStateOf("") }
+    var enteredPassword by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    fun submit() {
+        if (enteredPassword.isEmpty()) return
+        if (onVerifyPassword(enteredPassword)) {
+            onSuccess()
+        } else {
+            errorMessage = "Incorrect password. Try again."
+            enteredPassword = ""
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -203,7 +273,6 @@ fun PinVerifyDialog(
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Header Icon
                 Box(
                     modifier = Modifier
                         .size(56.dp)
@@ -222,43 +291,54 @@ fun PinVerifyDialog(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
-                    text = "Unlock Wallpaper",
+                    text = title,
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = TextPrimary
+                    color = TextPrimary,
+                    textAlign = TextAlign.Center
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                    text = "Enter your 4-digit PIN to turn off the forced wallpaper lock.",
+                    text = description,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(20.dp))
 
-                // 4-Digit Input
-                PinInputBox(
-                    pin = enteredPin,
+                OutlinedTextField(
+                    value = enteredPassword,
+                    onValueChange = {
+                        enteredPassword = it
+                        errorMessage = null
+                    },
+                    label = { Text("Security Password") },
+                    singleLine = true,
                     isError = errorMessage != null,
-                    onPinChange = { updated ->
-                        if (updated.length <= 4 && updated.all { it.isDigit() }) {
-                            enteredPin = updated
-                            errorMessage = null
-
-                            if (updated.length == 4) {
-                                val isCorrect = onVerifyPin(updated)
-                                if (isCorrect) {
-                                    onSuccess()
-                                } else {
-                                    errorMessage = "Incorrect PIN. Try again."
-                                    enteredPin = ""
-                                }
-                            }
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { submit() }
+                    ),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showPassword) "Hide password" else "Show password",
+                                tint = TextSecondary
+                            )
                         }
-                    }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
                 )
 
                 AnimatedVisibility(visible = errorMessage != null) {
@@ -271,7 +351,7 @@ fun PinVerifyDialog(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -287,17 +367,8 @@ fun PinVerifyDialog(
                     }
 
                     Button(
-                        onClick = {
-                            if (enteredPin.length == 4) {
-                                if (onVerifyPin(enteredPin)) {
-                                    onSuccess()
-                                } else {
-                                    errorMessage = "Incorrect PIN. Try again."
-                                    enteredPin = ""
-                                }
-                            }
-                        },
-                        enabled = enteredPin.length == 4,
+                        onClick = { submit() },
+                        enabled = enteredPassword.isNotEmpty(),
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -305,92 +376,7 @@ fun PinVerifyDialog(
                             contentColor = DarkBackground
                         )
                     ) {
-                        Text("Unlock", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * 4-digit PIN visual component with auto-focused numeric keyboard.
- */
-@Composable
-private fun PinInputBox(
-    pin: String,
-    isError: Boolean,
-    onPinChange: (String) -> Unit
-) {
-    val focusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
-    }
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier.clickable(
-            interactionSource = remember { MutableInteractionSource() },
-            indication = null
-        ) {
-            focusRequester.requestFocus()
-        }
-    ) {
-        // Invisible input field that grabs keyboard focus
-        BasicTextField(
-            value = pin,
-            onValueChange = onPinChange,
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.NumberPassword,
-                imeAction = ImeAction.Done
-            ),
-            modifier = Modifier
-                .size(1.dp)
-                .focusRequester(focusRequester)
-        )
-
-        // 4 Sleek Slots
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            for (i in 0 until 4) {
-                val isFilled = i < pin.length
-                val isCurrent = i == pin.length
-
-                val borderColor = when {
-                    isError -> ErrorRed
-                    isCurrent -> AccentPrimary
-                    isFilled -> AccentPrimary.copy(alpha = 0.7f)
-                    else -> DarkSurfaceVariant
-                }
-
-                val backgroundColor = when {
-                    isError -> ErrorRed.copy(alpha = 0.1f)
-                    isFilled -> AccentPrimary.copy(alpha = 0.15f)
-                    else -> DarkSurfaceVariant.copy(alpha = 0.4f)
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(backgroundColor)
-                        .border(
-                            width = if (isCurrent || isError) 2.dp else 1.dp,
-                            color = borderColor,
-                            shape = RoundedCornerShape(14.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (isFilled) {
-                        Box(
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .background(if (isError) ErrorRed else AccentPrimary)
-                        )
+                        Text(confirmButtonText, fontWeight = FontWeight.Bold)
                     }
                 }
             }

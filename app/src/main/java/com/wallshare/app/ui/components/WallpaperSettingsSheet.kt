@@ -1,17 +1,20 @@
 package com.wallshare.app.ui.components
 
-import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.GppGood
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wallpaper
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,17 +29,18 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.launch
 import com.wallshare.app.WallShareApplication
 import com.wallshare.app.ui.theme.*
 import com.wallshare.app.wallpaper.WallpaperCatchupHelper
 import com.wallshare.app.wallpaper.WallpaperPreferences
 import com.wallshare.app.wallpaper.WallpaperTarget
 import com.wallshare.app.wallpaper.lock.DeviceAdminHelper
+import com.wallshare.app.wallpaper.lock.SettingsGuardHelper
 import com.wallshare.app.wallpaper.lock.WallpaperLockService
 import com.wallshare.app.wallpaper.lock.WallpaperLockVault
-import com.wallshare.app.wallpaper.lock.ui.PinCreateDialog
-import com.wallshare.app.wallpaper.lock.ui.PinVerifyDialog
+import com.wallshare.app.wallpaper.lock.ui.PasswordCreateDialog
+import com.wallshare.app.wallpaper.lock.ui.PasswordVerifyDialog
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -49,16 +53,42 @@ fun WallpaperSettingsSheet(
     val coroutineScope = rememberCoroutineScope()
     val settings by preferences.settings.collectAsStateWithLifecycle()
     val isLockActive by lockVault.isLockActiveFlow.collectAsStateWithLifecycle()
-    var showPinCreateDialog by remember { mutableStateOf(false) }
-    var showPinVerifyDialog by remember { mutableStateOf(false) }
-    var showAdminPinVerifyDialog by remember { mutableStateOf(false) }
-    var isDeviceAdminActive by remember { mutableStateOf(DeviceAdminHelper.isAdminActive(context)) }
+    val isSettingsGuardEnabled by lockVault.isSettingsGuardEnabledFlow.collectAsStateWithLifecycle()
 
-    // Re-synchronize Device Admin status whenever sheet is displayed/resumed
+    var showLockPasswordCreateDialog by remember { mutableStateOf(false) }
+    var showLockPasswordVerifyDialog by remember { mutableStateOf(false) }
+    var showAdminPasswordVerifyDialog by remember { mutableStateOf(false) }
+    var showGuardPermissionDialog by remember { mutableStateOf(false) }
+    var showGuardPasswordCreateDialog by remember { mutableStateOf(false) }
+    var showGuardPasswordVerifyDialog by remember { mutableStateOf(false) }
+    var showEnableAllPasswordCreateDialog by remember { mutableStateOf(false) }
+    var showDisableAllPasswordVerifyDialog by remember { mutableStateOf(false) }
+    var awaitingAccessibilityEnable by remember { mutableStateOf(false) }
+
+    var isDeviceAdminActive by remember { mutableStateOf(DeviceAdminHelper.isAdminActive(context)) }
+    var isAccessibilityGranted by remember { mutableStateOf(SettingsGuardHelper.isAccessibilityEnabled(context)) }
+    var isOverlayGranted by remember { mutableStateOf(SettingsGuardHelper.canDrawOverlays(context)) }
+
+    // Re-synchronize Device Admin & optional Settings Guard permission states whenever sheet resumes
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        val active = DeviceAdminHelper.isAdminActive(context)
-        isDeviceAdminActive = active
-        lockVault.setDeviceAdminEnabled(active)
+        val activeAdmin = DeviceAdminHelper.isAdminActive(context)
+        isDeviceAdminActive = activeAdmin
+        lockVault.setDeviceAdminEnabled(activeAdmin)
+
+        val accessibilityNow = SettingsGuardHelper.isAccessibilityEnabled(context)
+        isAccessibilityGranted = accessibilityNow
+        isOverlayGranted = SettingsGuardHelper.canDrawOverlays(context)
+
+        if (!accessibilityNow && isSettingsGuardEnabled) {
+            lockVault.setSettingsGuardEnabled(false)
+        } else if (awaitingAccessibilityEnable && accessibilityNow) {
+            awaitingAccessibilityEnable = false
+            if (lockVault.hasPassword()) {
+                lockVault.setSettingsGuardEnabled(true)
+            } else {
+                showGuardPasswordCreateDialog = true
+            }
+        }
     }
 
     val adminLauncher = rememberLauncherForActivityResult(
@@ -70,6 +100,39 @@ fun WallpaperSettingsSheet(
     }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val effectiveGuardActive = isSettingsGuardEnabled && isAccessibilityGranted
+    val anyProtectionActive = isLockActive || isDeviceAdminActive || effectiveGuardActive
+    val allProtectionsActive = isLockActive && isDeviceAdminActive && effectiveGuardActive
+
+    fun activateAllAvailableProtections() {
+        if (!isLockActive) {
+            lockVault.clearLockedIds()
+            lockVault.setLockActive(true)
+            WallpaperLockService.start(context, applyLatestFriendWallpapers = true)
+        }
+        if (isAccessibilityGranted && !isSettingsGuardEnabled) {
+            lockVault.setSettingsGuardEnabled(true)
+        }
+        if (!isDeviceAdminActive) {
+            adminLauncher.launch(DeviceAdminHelper.createAdminPromptIntent(context))
+        }
+        if (!isAccessibilityGranted) {
+            showGuardPermissionDialog = true
+        }
+    }
+
+    fun disableAllProtections() {
+        lockVault.setLockActive(false)
+        lockVault.setSettingsGuardEnabled(false)
+        lockVault.clearPassword()
+        lockVault.clearLockedIds()
+        WallpaperLockService.stop(context)
+        if (DeviceAdminHelper.isAdminActive(context)) {
+            DeviceAdminHelper.removeAdmin(context)
+        }
+        lockVault.setDeviceAdminEnabled(false)
+        isDeviceAdminActive = false
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -83,6 +146,7 @@ fun WallpaperSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 36.dp)
         ) {
@@ -127,7 +191,7 @@ fun WallpaperSettingsSheet(
             // Safety Status Card
             val statusColor = when {
                 settings.autoApplyHome && settings.autoApplyLock -> AccentPrimary
-                settings.isAnyAutoApplyEnabled -> Color(0xFFF59E0B) // Amber
+                settings.isAnyAutoApplyEnabled -> Color(0xFFF59E0B)
                 else -> ErrorRed
             }
             val statusTitle = when {
@@ -227,22 +291,86 @@ fun WallpaperSettingsSheet(
                 modifier = Modifier.padding(vertical = 12.dp)
             )
 
+            // One-Tap Full Protection Master Switch (Enable/Disable all with a single password)
+            SettingToggleItem(
+                title = "All Protections (One-Tap)",
+                description = when {
+                    allProtectionsActive ->
+                        "All active: enter password once to turn off Lock, Admin & Guard"
+                    anyProtectionActive ->
+                        "Active: tap to disable all with one password"
+                    else ->
+                        "Enable Wallpaper Lock, Device Admin & Settings Guard together"
+                },
+                icon = Icons.Rounded.VerifiedUser,
+                checked = anyProtectionActive,
+                onCheckedChange = { desiredState ->
+                    if (desiredState) {
+                        if (lockVault.hasPassword()) {
+                            activateAllAvailableProtections()
+                        } else {
+                            showEnableAllPasswordCreateDialog = true
+                        }
+                    } else {
+                        if (lockVault.hasPassword()) {
+                            showDisableAllPasswordVerifyDialog = true
+                        } else {
+                            disableAllProtections()
+                        }
+                    }
+                }
+            )
+
+            if (anyProtectionActive && !allProtectionsActive) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = {
+                            if (lockVault.hasPassword()) {
+                                activateAllAvailableProtections()
+                            } else {
+                                showEnableAllPasswordCreateDialog = true
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = "Enable remaining protections",
+                            color = AccentPrimary,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                color = DarkSurfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.padding(vertical = 12.dp)
+            )
+
             // Forced Wallpaper Lock (Anti-Tamper Enforcer)
             SettingToggleItem(
                 title = "Forced Wallpaper Lock",
                 description = if (isLockActive)
                     "Active: manual wallpaper changes are instantly reverted"
                 else
-                    "PIN-protected: prevent any manual changes to your wallpaper",
+                    "Password-protected: prevent any manual changes to your wallpaper",
                 icon = Icons.Rounded.Shield,
                 checked = isLockActive,
                 onCheckedChange = { desiredState ->
                     if (desiredState) {
-                        // Toggling ON -> Request PIN creation
-                        showPinCreateDialog = true
+                        if (lockVault.hasPassword()) {
+                            lockVault.clearLockedIds()
+                            lockVault.setLockActive(true)
+                            WallpaperLockService.start(context, applyLatestFriendWallpapers = true)
+                        } else {
+                            showLockPasswordCreateDialog = true
+                        }
                     } else {
-                        // Toggling OFF -> Intercept and verify PIN
-                        showPinVerifyDialog = true
+                        showLockPasswordVerifyDialog = true
                     }
                 }
             )
@@ -265,9 +393,9 @@ fun WallpaperSettingsSheet(
                     if (desiredState) {
                         adminLauncher.launch(DeviceAdminHelper.createAdminPromptIntent(context))
                     } else {
-                        // Turning OFF -> Require PIN verification only while Wallpaper Lock is active
-                        if (isLockActive && lockVault.hasPin()) {
-                            showAdminPinVerifyDialog = true
+                        // Turning OFF -> Require password when Wallpaper Lock or Settings Guard has a password set
+                        if ((isLockActive || effectiveGuardActive) && lockVault.hasPassword()) {
+                            showAdminPasswordVerifyDialog = true
                         } else {
                             DeviceAdminHelper.removeAdmin(context)
                             lockVault.setDeviceAdminEnabled(false)
@@ -277,9 +405,73 @@ fun WallpaperSettingsSheet(
                 }
             )
 
+            HorizontalDivider(
+                color = DarkSurfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.padding(vertical = 12.dp)
+            )
+
+            // Optional Parental-Control Style Settings Guard
+            SettingToggleItem(
+                title = "Settings Tamper Guard",
+                description = if (effectiveGuardActive)
+                    "Active: blocks Device Admin & WallShare settings outside the app"
+                else
+                    "Optional: block disabling Device Admin from Android Settings",
+                icon = Icons.Rounded.GppGood,
+                checked = effectiveGuardActive,
+                onCheckedChange = { desiredState ->
+                    if (desiredState) {
+                        if (!isAccessibilityGranted) {
+                            showGuardPermissionDialog = true
+                        } else if (!lockVault.hasPassword()) {
+                            showGuardPasswordCreateDialog = true
+                        } else {
+                            lockVault.setSettingsGuardEnabled(true)
+                        }
+                    } else {
+                        if (lockVault.hasPassword()) {
+                            showGuardPasswordVerifyDialog = true
+                        } else {
+                            lockVault.setSettingsGuardEnabled(false)
+                        }
+                    }
+                }
+            )
+
+            if (effectiveGuardActive && !isOverlayGranted) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = DarkSurfaceVariant.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Optional: Allow Display over other apps to show a password overlay when blocking Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
+                        )
+                        TextButton(
+                            onClick = {
+                                context.startActivity(SettingsGuardHelper.createOverlayPermissionIntent(context))
+                            }
+                        ) {
+                            Text("Allow", color = AccentPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Notice about old wallpapers cleanup & lock protection
+            // Status summary notice
             Card(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = DarkSurfaceVariant.copy(alpha = 0.4f)),
@@ -287,59 +479,187 @@ fun WallpaperSettingsSheet(
             ) {
                 Text(
                     text = when {
+                        isLockActive && isDeviceAdminActive && effectiveGuardActive ->
+                            "🛡️ Full Protection ON: Wallpaper Lock, Device Admin, and Settings Tamper Guard are active. Manage or disable them inside WallShare with your password."
                         isLockActive && isDeviceAdminActive ->
-                            "🛡️ Wallpaper Lock & Device Admin are ON: WallShare is actively guarding your wallpaper and protected against uninstallation or force-stopping. Enter your PIN to disable."
+                            "🛡️ Wallpaper Lock & Device Admin are ON: WallShare is guarding your wallpaper and protected against uninstallation or force-stopping. Enter your password to disable."
                         isLockActive ->
-                            "🛡️ Wallpaper Lock is ON: A background enforcer service is guarding your wallpaper. To disable or change wallpapers, turn off the toggle and enter your 4-digit PIN."
+                            "🛡️ Wallpaper Lock is ON: A background enforcer service is guarding your wallpaper. To disable or change wallpapers manually, turn off the toggle and enter your password."
+                        effectiveGuardActive ->
+                            "🛡️ Settings Tamper Guard is ON: Android Settings pages for Device Admin and WallShare are blocked unless managed inside WallShare with your password."
                         isDeviceAdminActive ->
                             "🛡️ Device Admin Protection is ON: WallShare is protected against accidental uninstallation or force-stopping even while Wallpaper Lock is off."
                         else ->
                             "🔒 Privacy note: Wallpapers are applied directly via Android's wallpaper service and automatically cleaned up from cloud storage after delivery."
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isLockActive || isDeviceAdminActive) AccentPrimary else TextSecondary,
+                    color = if (isLockActive || isDeviceAdminActive || effectiveGuardActive) AccentPrimary else TextSecondary,
                     modifier = Modifier.padding(12.dp)
                 )
             }
         }
     }
 
-    if (showPinCreateDialog) {
-        PinCreateDialog(
-            onDismiss = { showPinCreateDialog = false },
-            onPinCreated = { pin ->
-                lockVault.savePin(pin)
+    if (showLockPasswordCreateDialog) {
+        PasswordCreateDialog(
+            title = "Create Security Password",
+            description = "Choose a password (at least 4 characters) to lock your wallpaper. You'll need it to unlock later.",
+            confirmButtonText = "Lock",
+            onDismiss = { showLockPasswordCreateDialog = false },
+            onPasswordCreated = { password ->
+                lockVault.savePassword(password)
                 lockVault.clearLockedIds()
                 lockVault.setLockActive(true)
                 WallpaperLockService.start(context, applyLatestFriendWallpapers = true)
-                showPinCreateDialog = false
+                showLockPasswordCreateDialog = false
             }
         )
     }
 
-    if (showPinVerifyDialog) {
-        PinVerifyDialog(
-            onDismiss = { showPinVerifyDialog = false },
-            onVerifyPin = { pin -> lockVault.verifyPin(pin) },
+    if (showLockPasswordVerifyDialog) {
+        PasswordVerifyDialog(
+            title = "Unlock Wallpaper",
+            description = "Enter your security password to turn off the forced wallpaper lock.",
+            confirmButtonText = "Unlock",
+            onDismiss = { showLockPasswordVerifyDialog = false },
+            onVerifyPassword = { password -> lockVault.verifyPassword(password) },
             onSuccess = {
                 lockVault.setLockActive(false)
-                lockVault.clearPin()
+                if (!lockVault.isSettingsGuardEnabled()) {
+                    lockVault.clearPassword()
+                }
                 lockVault.clearLockedIds()
                 WallpaperLockService.stop(context)
-                showPinVerifyDialog = false
+                showLockPasswordVerifyDialog = false
             }
         )
     }
 
-    if (showAdminPinVerifyDialog) {
-        PinVerifyDialog(
-            onDismiss = { showAdminPinVerifyDialog = false },
-            onVerifyPin = { pin -> lockVault.verifyPin(pin) },
+    if (showAdminPasswordVerifyDialog) {
+        PasswordVerifyDialog(
+            title = "Disable Device Admin",
+            description = "Enter your security password to remove Device Admin protection.",
+            confirmButtonText = "Disable",
+            onDismiss = { showAdminPasswordVerifyDialog = false },
+            onVerifyPassword = { password -> lockVault.verifyPassword(password) },
             onSuccess = {
                 DeviceAdminHelper.removeAdmin(context)
                 lockVault.setDeviceAdminEnabled(false)
                 isDeviceAdminActive = false
-                showAdminPinVerifyDialog = false
+                showAdminPasswordVerifyDialog = false
+            }
+        )
+    }
+
+    if (showGuardPermissionDialog) {
+        AlertDialog(
+            onDismissRequest = { showGuardPermissionDialog = false },
+            containerColor = DarkSurface,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("Enable Optional Settings Guard", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "To block Device Admin deactivation in Android Settings, enable the WallShare service under Accessibility.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "Tip (Android 13+): If WallShare is greyed out in Accessibility, open App Info → ⋮ menu → Allow restricted settings first. You can also optionally allow Display over other apps for the password overlay.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary.copy(alpha = 0.85f)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showGuardPermissionDialog = false
+                        awaitingAccessibilityEnable = true
+                        context.startActivity(SettingsGuardHelper.createAccessibilitySettingsIntent())
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AccentPrimary,
+                        contentColor = DarkBackground
+                    )
+                ) {
+                    Text("Open Accessibility", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            context.startActivity(SettingsGuardHelper.createAppInfoIntent(context))
+                        }
+                    ) {
+                        Text("App Info", color = TextSecondary)
+                    }
+                    TextButton(
+                        onClick = { showGuardPermissionDialog = false }
+                    ) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                }
+            }
+        )
+    }
+
+    if (showGuardPasswordCreateDialog) {
+        PasswordCreateDialog(
+            title = "Set Guard Password",
+            description = "Choose a password (at least 4 characters) to protect Device Admin and Settings Tamper Guard.",
+            confirmButtonText = "Enable Guard",
+            onDismiss = { showGuardPasswordCreateDialog = false },
+            onPasswordCreated = { password ->
+                lockVault.savePassword(password)
+                lockVault.setSettingsGuardEnabled(true)
+                showGuardPasswordCreateDialog = false
+            }
+        )
+    }
+
+    if (showGuardPasswordVerifyDialog) {
+        PasswordVerifyDialog(
+            title = "Disable Settings Guard",
+            description = "Enter your security password to turn off Settings Tamper Guard.",
+            confirmButtonText = "Disable",
+            onDismiss = { showGuardPasswordVerifyDialog = false },
+            onVerifyPassword = { password -> lockVault.verifyPassword(password) },
+            onSuccess = {
+                lockVault.setSettingsGuardEnabled(false)
+                if (!lockVault.isLockActive()) {
+                    lockVault.clearPassword()
+                }
+                showGuardPasswordVerifyDialog = false
+            }
+        )
+    }
+
+    if (showEnableAllPasswordCreateDialog) {
+        PasswordCreateDialog(
+            title = "Enable All Protections",
+            description = "Set one security password to turn on Wallpaper Lock, Device Admin, and Settings Guard together.",
+            confirmButtonText = "Enable All",
+            onDismiss = { showEnableAllPasswordCreateDialog = false },
+            onPasswordCreated = { password ->
+                lockVault.savePassword(password)
+                showEnableAllPasswordCreateDialog = false
+                activateAllAvailableProtections()
+            }
+        )
+    }
+
+    if (showDisableAllPasswordVerifyDialog) {
+        PasswordVerifyDialog(
+            title = "Disable All Protections",
+            description = "Enter your security password once to turn off Wallpaper Lock, Device Admin, and Settings Guard.",
+            confirmButtonText = "Disable All",
+            onDismiss = { showDisableAllPasswordVerifyDialog = false },
+            onVerifyPassword = { password -> lockVault.verifyPassword(password) },
+            onSuccess = {
+                disableAllProtections()
+                showDisableAllPasswordVerifyDialog = false
             }
         )
     }

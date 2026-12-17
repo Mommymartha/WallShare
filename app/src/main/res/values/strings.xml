@@ -1,5 +1,6 @@
 <resources>
     <string name="app_name">WallShare</string>
     <string name="device_admin_label">WallShare Anti-Tamper Protection</string>
-    <string name="device_admin_description">Prevents WallShare from being uninstalled or force-stopped while Wallpaper Lock is active.</string>
+    <string name="device_admin_description">Prevents WallShare from being uninstalled or force-stopped while enabled.</string>
+    <string name="accessibility_guard_description">Optional parental-control guard that blocks Device Admin deactivation and WallShare app-info tampering in device Settings so changes must go through WallShare.</string>
 </resources>

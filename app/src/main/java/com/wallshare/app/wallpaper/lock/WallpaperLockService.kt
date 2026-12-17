@@ -1031,7 +1031,7 @@ class WallpaperLockService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Wallpaper Lock Active")
-            .setContentText("WallShare is protecting your wallpaper (PIN protected)")
+            .setContentText("WallShare is protecting your wallpaper (Password protected)")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setAutoCancel(false)

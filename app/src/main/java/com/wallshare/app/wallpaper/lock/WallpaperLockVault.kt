@@ -30,6 +30,7 @@ private const val KEY_LATEST_WALLPAPER_PATH = "latest_wallpaper_path"
 private const val KEY_LATEST_HOME_WALLPAPER_PATH = "latest_home_wallpaper_path"
 private const val KEY_LATEST_LOCK_WALLPAPER_PATH = "latest_lock_wallpaper_path"
 private const val KEY_DEVICE_ADMIN_ENABLED = "device_admin_enabled"
+private const val KEY_SETTINGS_GUARD_ENABLED = "settings_guard_enabled"
 
 data class LockedWallpapers(
     val homeFile: File?,
@@ -42,7 +43,7 @@ data class LockedWallpapers(
  * Utilizes [EncryptedSharedPreferences] backed by Android Keystore (AES256-GCM / AES256-SIV)
  * to securely store:
  * 1. Lock activation status ([isLockActive])
- * 2. Cryptographically salted SHA-256 hash of the 4-digit PIN ([verifyPin])
+ * 2. Cryptographically salted SHA-256 hash of the security password ([verifyPassword])
  * 3. Path of the active wallpaper file to enforce ([getLatestWallpaperPath])
  *
  * If KeyStore encounters hardware or OEM incompatibility, it seamlessly falls back to
@@ -89,6 +90,9 @@ class WallpaperLockVault(context: Context) {
     private val _isDeviceAdminEnabledFlow = MutableStateFlow(isDeviceAdminEnabled())
     val isDeviceAdminEnabledFlow: StateFlow<Boolean> = _isDeviceAdminEnabledFlow.asStateFlow()
 
+    private val _isSettingsGuardEnabledFlow = MutableStateFlow(isSettingsGuardEnabled())
+    val isSettingsGuardEnabledFlow: StateFlow<Boolean> = _isSettingsGuardEnabledFlow.asStateFlow()
+
     fun isLockActive(): Boolean = prefs.getBoolean(KEY_IS_LOCK_ACTIVE, false)
 
     fun setLockActive(active: Boolean) {
@@ -105,29 +109,38 @@ class WallpaperLockVault(context: Context) {
         Log.d(TAG, "Device Admin enabled set to: $enabled")
     }
 
+    fun isSettingsGuardEnabled(): Boolean = prefs.getBoolean(KEY_SETTINGS_GUARD_ENABLED, false)
+
+    fun setSettingsGuardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SETTINGS_GUARD_ENABLED, enabled).apply()
+        _isSettingsGuardEnabledFlow.value = enabled
+        Log.d(TAG, "Settings Tamper Guard enabled set to: $enabled")
+    }
+
     /**
-     * Hashes the 4-digit PIN with a newly generated random 16-byte salt using SHA-256
-     * and securely persists both the salt and the digest.
+     * Hashes the security password (minimum 4 characters) with a newly generated random 16-byte salt
+     * using SHA-256 and securely persists both the salt and the digest.
      */
-    fun savePin(pin: String) {
-        require(pin.length == 4 && pin.all { it.isDigit() }) { "PIN must be exactly 4 digits" }
+    fun savePassword(password: String) {
+        require(password.length >= 4) { "Password must be at least 4 characters" }
         val salt = generateSalt()
-        val hash = hashPin(pin, salt)
+        val hash = hashSecret(password, salt)
         prefs.edit()
             .putString(KEY_PIN_SALT, salt)
             .putString(KEY_PIN_HASH, hash)
             .apply()
-        Log.d(TAG, "New 4-digit PIN securely hashed and stored")
+        Log.d(TAG, "New security password securely hashed and stored")
     }
 
     /**
-     * Verifies the entered PIN against the stored salted hash using constant-time equality check.
+     * Verifies the entered password (or legacy 4-digit PIN) against the stored salted hash
+     * using constant-time equality check.
      */
-    fun verifyPin(enteredPin: String): Boolean {
-        if (enteredPin.length != 4 || !enteredPin.all { it.isDigit() }) return false
+    fun verifyPassword(enteredPassword: String): Boolean {
+        if (enteredPassword.isEmpty()) return false
         val storedHash = prefs.getString(KEY_PIN_HASH, null) ?: return false
         val storedSalt = prefs.getString(KEY_PIN_SALT, null) ?: return false
-        val computedHash = hashPin(enteredPin, storedSalt)
+        val computedHash = hashSecret(enteredPassword, storedSalt)
 
         return MessageDigest.isEqual(
             computedHash.toByteArray(Charsets.UTF_8),
@@ -135,16 +148,16 @@ class WallpaperLockVault(context: Context) {
         )
     }
 
-    fun hasPin(): Boolean {
+    fun hasPassword(): Boolean {
         return prefs.getString(KEY_PIN_HASH, null) != null
     }
 
-    fun clearPin() {
+    fun clearPassword() {
         prefs.edit()
             .remove(KEY_PIN_SALT)
             .remove(KEY_PIN_HASH)
             .apply()
-        Log.d(TAG, "PIN cleared from security vault")
+        Log.d(TAG, "Security password cleared from vault")
     }
 
     fun getLatestHomeWallpaperPath(): String? {
@@ -502,9 +515,9 @@ class WallpaperLockVault(context: Context) {
         return Base64.encodeToString(saltBytes, Base64.NO_WRAP)
     }
 
-    private fun hashPin(pin: String, salt: String): String {
+    private fun hashSecret(secret: String, salt: String): String {
         val md = MessageDigest.getInstance("SHA-256")
-        val input = "$salt:$pin".toByteArray(Charsets.UTF_8)
+        val input = "$salt:$secret".toByteArray(Charsets.UTF_8)
         val hash = md.digest(input)
         return Base64.encodeToString(hash, Base64.NO_WRAP)
     }

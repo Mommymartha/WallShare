@@ -25,5 +25,5 @@ class AppContainer(context: Context) {
 
     val authRepository by lazy { AuthRepository(supabase, credentialManager) }
     val wallpaperPreferences by lazy { com.wallshare.app.wallpaper.WallpaperPreferences(context) }
-    val wallpaperLockVault by lazy { com.wallshare.app.wallpaper.lock.WallpaperLockVault(context) }
+    val wallpaperLockVault by lazy { com.wallshare.app.wallpaper.lock.WallpaperLockVault.getInstance(context) }
 }

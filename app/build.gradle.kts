@@ -84,7 +84,7 @@ dependencies {
     implementation(libs.supabase.auth)
     implementation(libs.supabase.storage)
     implementation(libs.supabase.realtime)
-    implementation(libs.ktor.client.android)
+    implementation(libs.ktor.client.okhttp)
 
     // Google Sign-In via Credential Manager (feeds the ID token into Supabase auth)
     implementation(libs.credentials)

@@ -4,6 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.work.Constraints
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import com.wallshare.app.wallpaper.WallpaperPollWorker
 
 private const val TAG = "WallpaperLockReviver"
 
@@ -22,14 +29,30 @@ class WallpaperLockReviverReceiver : BroadcastReceiver() {
         Log.d(TAG, "Reviver received broadcast action: $action")
 
         try {
-            val vault = WallpaperLockVault(context)
+            val vault = WallpaperLockVault.getInstance(context)
             if (vault.isLockActive()) {
                 if (WallpaperLockService.isSelfUpdateActive()) {
                     Log.d(TAG, "Self-update active, ignoring reviver trigger")
                     return
                 }
                 Log.i(TAG, "Lock is active — ensuring WallpaperLockService is running")
-                WallpaperLockService.start(context)
+                val started = WallpaperLockService.start(context)
+                if (!started) {
+                    // Android 12+ blocked background FGS start — enqueue expedited poll fallback
+                    val fallbackWork = OneTimeWorkRequestBuilder<WallpaperPollWorker>()
+                        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                        .setConstraints(
+                            Constraints.Builder()
+                                .setRequiredNetworkType(NetworkType.CONNECTED)
+                                .build()
+                        )
+                        .build()
+                    WorkManager.getInstance(context).enqueueUniqueWork(
+                        "wallshare-reviver-poll",
+                        ExistingWorkPolicy.REPLACE,
+                        fallbackWork
+                    )
+                }
             } else {
                 Log.d(TAG, "Lock is not active, ignoring reviver trigger")
             }

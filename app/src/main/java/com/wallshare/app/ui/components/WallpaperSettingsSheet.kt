@@ -1,7 +1,6 @@
 package com.wallshare.app.ui.components
 
 import android.content.Context
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -256,27 +255,18 @@ fun WallpaperSettingsSheet(
             // Optional Device Admin Option (Uninstall & Force-Stop Protection)
             SettingToggleItem(
                 title = "Device Admin Protection",
-                description = when {
-                    isDeviceAdminActive ->
-                        "Active: prevents app uninstallation and force-stopping"
-                    !isLockActive ->
-                        "Optional: enable Forced Wallpaper Lock first to activate"
-                    else ->
-                        "Optional: prevent uninstall & force-stop so lock cannot be bypassed"
-                },
+                description = if (isDeviceAdminActive)
+                    "Active: prevents app uninstallation and force-stopping"
+                else
+                    "Optional: prevent uninstall & force-stop from device settings",
                 icon = Icons.Rounded.AdminPanelSettings,
                 checked = isDeviceAdminActive,
-                enabled = isLockActive || isDeviceAdminActive,
                 onCheckedChange = { desiredState ->
                     if (desiredState) {
-                        if (!isLockActive) {
-                            Toast.makeText(context, "Please enable Forced Wallpaper Lock first", Toast.LENGTH_SHORT).show()
-                        } else {
-                            adminLauncher.launch(DeviceAdminHelper.createAdminPromptIntent(context))
-                        }
+                        adminLauncher.launch(DeviceAdminHelper.createAdminPromptIntent(context))
                     } else {
-                        // Turning OFF -> Requires PIN verification if PIN exists
-                        if (lockVault.hasPin()) {
+                        // Turning OFF -> Require PIN verification only while Wallpaper Lock is active
+                        if (isLockActive && lockVault.hasPin()) {
                             showAdminPinVerifyDialog = true
                         } else {
                             DeviceAdminHelper.removeAdmin(context)
@@ -301,11 +291,13 @@ fun WallpaperSettingsSheet(
                             "🛡️ Wallpaper Lock & Device Admin are ON: WallShare is actively guarding your wallpaper and protected against uninstallation or force-stopping. Enter your PIN to disable."
                         isLockActive ->
                             "🛡️ Wallpaper Lock is ON: A background enforcer service is guarding your wallpaper. To disable or change wallpapers, turn off the toggle and enter your 4-digit PIN."
+                        isDeviceAdminActive ->
+                            "🛡️ Device Admin Protection is ON: WallShare is protected against accidental uninstallation or force-stopping even while Wallpaper Lock is off."
                         else ->
                             "🔒 Privacy note: Wallpapers are applied directly via Android's wallpaper service and automatically cleaned up from cloud storage after delivery."
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isLockActive) AccentPrimary else TextSecondary,
+                    color = if (isLockActive || isDeviceAdminActive) AccentPrimary else TextSecondary,
                     modifier = Modifier.padding(12.dp)
                 )
             }
@@ -317,10 +309,9 @@ fun WallpaperSettingsSheet(
             onDismiss = { showPinCreateDialog = false },
             onPinCreated = { pin ->
                 lockVault.savePin(pin)
-                // Securely capture and cache the currently active wallpapers for both screens for the enforcer
-                lockVault.ensureLockedWallpapersReady()
+                lockVault.clearLockedIds()
                 lockVault.setLockActive(true)
-                WallpaperLockService.start(context)
+                WallpaperLockService.start(context, applyLatestFriendWallpapers = true)
                 showPinCreateDialog = false
             }
         )
@@ -333,12 +324,8 @@ fun WallpaperSettingsSheet(
             onSuccess = {
                 lockVault.setLockActive(false)
                 lockVault.clearPin()
+                lockVault.clearLockedIds()
                 WallpaperLockService.stop(context)
-                if (DeviceAdminHelper.isAdminActive(context)) {
-                    DeviceAdminHelper.removeAdmin(context)
-                    lockVault.setDeviceAdminEnabled(false)
-                    isDeviceAdminActive = false
-                }
                 showPinVerifyDialog = false
             }
         )

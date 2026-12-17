@@ -64,7 +64,13 @@ class AuthViewModel(
             return
         }
 
-        val profile = authRepository.fetchOwnProfile()
+        val profile = try {
+            authRepository.fetchOwnProfile()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch profile for $uid", e)
+            _state.value = AuthState.ProfileSyncError(uid)
+            return
+        }
         _state.value = when {
             profile == null -> {
                 Log.e(TAG, "Authenticated user $uid has no readable profiles row")

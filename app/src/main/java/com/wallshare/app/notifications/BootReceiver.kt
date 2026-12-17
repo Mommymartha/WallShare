@@ -49,7 +49,7 @@ class BootReceiver : BroadcastReceiver() {
 
             // Reboot Trap: Restart WallpaperLockService if Forced Wallpaper Lock was active
             try {
-                val lockVault = com.wallshare.app.wallpaper.lock.WallpaperLockVault(context)
+                val lockVault = com.wallshare.app.wallpaper.lock.WallpaperLockVault.getInstance(context)
                 if (lockVault.isLockActive()) {
                     Log.i(TAG, "Wallpaper lock active on boot — restarting WallpaperLockService")
                     com.wallshare.app.wallpaper.lock.WallpaperLockService.start(context)

@@ -25,15 +25,29 @@ import androidx.core.content.ContextCompat
 import com.wallshare.app.MainActivity
 import com.wallshare.app.R
 import com.wallshare.app.WallShareApplication
+import com.wallshare.app.wallpaper.WallpaperCatchupHelper
 import com.wallshare.app.wallpaper.WallpaperWorker
-import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.postgrest.query.filter.FilterOperator
+import io.github.jan.supabase.realtime.PostgresAction
+import io.github.jan.supabase.realtime.RealtimeChannel
+import io.github.jan.supabase.realtime.broadcastFlow
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.postgresChangeFlow
+import io.github.jan.supabase.realtime.realtime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 
 private const val TAG = "WallpaperLockService"
@@ -59,8 +73,13 @@ class WallpaperLockService : Service() {
 
     private var colorsListener: WallpaperManager.OnColorsChangedListener? = null
     private var wallpaperChangedReceiver: BroadcastReceiver? = null
-    private val enforcementMutex = Mutex()
+    private var screenWakeReceiver: BroadcastReceiver? = null
     private var pollingRunnable: Runnable? = null
+    private var backgroundPollJob: Job? = null
+    private var realtimeJob: Job? = null
+    private var realtimeChannel: RealtimeChannel? = null
+    private var postgresRealtimeJob: Job? = null
+    private var postgresRealtimeChannel: RealtimeChannel? = null
     private var pendingCheckCounter = 0
     @Volatile
     private var isCheckingPendingWallpapers = false
@@ -98,16 +117,41 @@ class WallpaperLockService : Service() {
     }
 
     companion object {
+        private const val EXTRA_APPLY_LATEST_FRIEND_WALLPAPERS = "apply_latest_friend_wallpapers"
+
         @Volatile
         private var instance: WallpaperLockService? = null
+
+        private val enforcementMutex = Mutex()
 
         @Volatile
         private var isEnforcing: Boolean = false
 
         @Volatile
+        private var isIncomingUpdateActive: Boolean = false
+
+        @Volatile
         private var selfUpdateUntilTimestamp: Long = 0L
 
         fun isEnforcing(): Boolean = isEnforcing
+
+        fun isRunning(): Boolean = instance != null
+
+        /**
+         * Serializes incoming WallShare wallpaper updates against lock enforcement so an in-flight
+         * revert can never overwrite a newly received friend wallpaper.
+         */
+        suspend fun <T> runWithIncomingWallpaperLock(block: suspend () -> T): T {
+            isIncomingUpdateActive = true
+            armSelfUpdateWindow(15_000L)
+            return try {
+                enforcementMutex.withLock {
+                    block()
+                }
+            } finally {
+                isIncomingUpdateActive = false
+            }
+        }
 
         /** Marks that WallShare is performing a friend wallpaper change, so events within [durationMs] are ignored */
         fun armSelfUpdateWindow(durationMs: Long = 2000L) {
@@ -133,13 +177,19 @@ class WallpaperLockService : Service() {
         }
 
         /** Starts the Enforcer Foreground Service */
-        fun start(context: Context) {
-            val intent = Intent(context, WallpaperLockService::class.java)
-            try {
+        fun start(context: Context, applyLatestFriendWallpapers: Boolean = false): Boolean {
+            val intent = Intent(context, WallpaperLockService::class.java).apply {
+                if (applyLatestFriendWallpapers) {
+                    putExtra(EXTRA_APPLY_LATEST_FRIEND_WALLPAPERS, true)
+                }
+            }
+            return try {
                 ContextCompat.startForegroundService(context, intent)
-                Log.d(TAG, "WallpaperLockService start requested")
+                Log.d(TAG, "WallpaperLockService start requested (applyLatest=$applyLatestFriendWallpapers)")
+                true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start WallpaperLockService", e)
+                false
             }
         }
 
@@ -164,11 +214,11 @@ class WallpaperLockService : Service() {
             imagePath: String,
             which: Int = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
         ) {
-            armSelfUpdateWindow(10_000L)
+            armSelfUpdateWindow(15_000L)
             invalidateBitmapCache()
             Log.i(TAG, "Incoming wallpaper update initiated: $imagePath (which=$which)")
             try {
-                val vault = WallpaperLockVault(context)
+                val vault = WallpaperLockVault.getInstance(context)
                 val sourceFile = File(imagePath)
                 if (sourceFile.exists() && sourceFile.length() > 0) {
                     vault.updateLockedWallpaper(sourceFile, which)
@@ -187,11 +237,11 @@ class WallpaperLockService : Service() {
             bitmap: android.graphics.Bitmap,
             which: Int = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
         ) {
-            armSelfUpdateWindow(10_000L)
+            armSelfUpdateWindow(15_000L)
             invalidateBitmapCache()
             Log.i(TAG, "Incoming wallpaper bitmap update initiated (which=$which)")
             try {
-                val vault = WallpaperLockVault(context)
+                val vault = WallpaperLockVault.getInstance(context)
                 vault.updateLockedWallpaperBitmap(bitmap, which)
                 Log.d(TAG, "Pre-staged incoming locked wallpaper bitmap for which=$which")
             } catch (e: Exception) {
@@ -207,18 +257,19 @@ class WallpaperLockService : Service() {
             imagePath: String? = null,
             which: Int = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
         ) {
-            // Keep window armed for 3000ms after setBitmap completes to catch any trailing OS callbacks
-            armSelfUpdateWindow(3000L)
+            // Keep window armed for 4000ms after setBitmap completes to catch any trailing OS callbacks
+            armSelfUpdateWindow(4000L)
             invalidateBitmapCache()
+            val appContext = context.applicationContext
             try {
-                val vault = WallpaperLockVault(context)
+                val vault = WallpaperLockVault.getInstance(appContext)
                 if (imagePath != null) {
                     val sourceFile = File(imagePath)
                     if (sourceFile.exists() && sourceFile.length() > 0) {
                         vault.updateLockedWallpaper(sourceFile, which)
                     }
                 }
-                val wm = WallpaperManager.getInstance(context)
+                val wm = WallpaperManager.getInstance(appContext)
                 val sysId = wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
                 val lockId = wm.getWallpaperId(WallpaperManager.FLAG_LOCK)
                 if ((which and WallpaperManager.FLAG_SYSTEM) != 0 || sysId != -1) {
@@ -226,6 +277,28 @@ class WallpaperLockService : Service() {
                 }
                 vault.saveLastAppliedLockId(lockId)
                 Log.i(TAG, "Self-applied wallpaper synced with lock vault (which=$which, sys=$sysId, lock=$lockId)")
+
+                // Re-sync IDs after a short settle delay in case the OEM WallpaperManager updates IDs asynchronously
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (isSelfUpdateActive() && !isEnforcing) {
+                        try {
+                            val settledSys = wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
+                            val settledLock = wm.getWallpaperId(WallpaperManager.FLAG_LOCK)
+                            if ((which and WallpaperManager.FLAG_SYSTEM) != 0 || settledSys != -1) {
+                                vault.saveLastAppliedSystemId(settledSys)
+                            }
+                            vault.saveLastAppliedLockId(settledLock)
+                            invalidateBitmapCache()
+                            Log.d(TAG, "Post-settle vault IDs synced (sys=$settledSys, lock=$settledLock)")
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Post-settle vault ID sync failed", e)
+                        }
+                    }
+                }, 700L)
+
+                if (vault.isLockActive() && instance == null) {
+                    start(appContext)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to sync self-applied wallpaper to vault", e)
             }
@@ -235,17 +308,18 @@ class WallpaperLockService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        vault = WallpaperLockVault(applicationContext)
+        vault = WallpaperLockVault.getInstance(applicationContext)
         wallpaperManager = WallpaperManager.getInstance(applicationContext)
 
         createNotificationChannel()
         startServiceForeground()
         registerWallpaperListener()
         registerWallpaperChangedReceiver()
+        registerScreenWakeReceiver()
         startWallpaperIdPolling()
-        checkWallpaperIntegrityOnStart()
-        checkForIncomingPendingWallpapers()
-        Log.i(TAG, "WallpaperLockService created — 3-layer enforcer active (colors listener + broadcast + polling)")
+        startBackgroundPendingPollLoop()
+        startRealtimeWallpaperSubscription()
+        Log.i(TAG, "WallpaperLockService created — 3-layer enforcer + Realtime active")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -257,15 +331,35 @@ class WallpaperLockService : Service() {
 
         // Re-affirm foreground notification
         startServiceForeground()
-        checkWallpaperIntegrityOnStart()
-        checkForIncomingPendingWallpapers()
+
+        val applyFriendWallpapers = intent?.getBooleanExtra(EXTRA_APPLY_LATEST_FRIEND_WALLPAPERS, false) == true
+        if (applyFriendWallpapers) {
+            serviceScope.launch {
+                try {
+                    WallpaperCatchupHelper.applyLatestFriendWallpapersForLock(applicationContext)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to apply latest friend wallpapers on lock activation", e)
+                    vault.ensureLockedWallpapersReady()
+                }
+            }
+        } else {
+            checkWallpaperIntegrityOnStart()
+            checkForIncomingPendingWallpapers()
+        }
+
+        if (realtimeJob == null || realtimeJob?.isActive != true) {
+            startRealtimeWallpaperSubscription()
+        }
+        if (backgroundPollJob == null || backgroundPollJob?.isActive != true) {
+            startBackgroundPendingPollLoop()
+        }
 
         return START_STICKY
     }
 
     private fun checkWallpaperIntegrityOnStart() {
         if (!vault.isLockActive()) return
-        if (isSelfUpdateActive() || isEnforcing) {
+        if (isSelfUpdateActive() || isEnforcing || isIncomingUpdateActive) {
             Log.d(TAG, "Skipping checkWallpaperIntegrityOnStart: update or enforcement in progress")
             return
         }
@@ -305,7 +399,10 @@ class WallpaperLockService : Service() {
     }
 
     override fun onDestroy() {
+        stopRealtimeWallpaperSubscription()
+        stopBackgroundPendingPollLoop()
         stopWallpaperIdPolling()
+        unregisterScreenWakeReceiver()
         unregisterWallpaperChangedReceiver()
         unregisterWallpaperListener()
         clearBitmapCache()
@@ -320,6 +417,172 @@ class WallpaperLockService : Service() {
         }
 
         super.onDestroy()
+    }
+
+    private fun startBackgroundPendingPollLoop() {
+        backgroundPollJob?.cancel()
+        backgroundPollJob = serviceScope.launch {
+            while (isActive && vault.isLockActive()) {
+                delay(8_000L)
+                if (!vault.isLockActive()) break
+                checkForIncomingPendingWallpapers()
+            }
+        }
+    }
+
+    private fun stopBackgroundPendingPollLoop() {
+        backgroundPollJob?.cancel()
+        backgroundPollJob = null
+    }
+
+    private fun startRealtimeWallpaperSubscription() {
+        realtimeJob?.cancel()
+        realtimeJob = serviceScope.launch {
+            while (isActive && vault.isLockActive()) {
+                var channel: RealtimeChannel? = null
+                try {
+                    val app = applicationContext as? WallShareApplication ?: break
+                    val supabase = app.container.supabase
+                    val userId = withTimeout(12_000L) {
+                        WallpaperWorker.ensureAuthenticatedSession(supabase)
+                    }
+                    if (userId == null) {
+                        Log.w(TAG, "Realtime broadcast setup skipped: no authenticated session")
+                        delay(10_000L)
+                        continue
+                    }
+
+                    channel = supabase.channel("wallpaper_inbox_$userId")
+                    realtimeChannel = channel
+
+                    val broadcastFlow = channel.broadcastFlow<JsonObject>(event = "new_wallpaper")
+                    val collectorJob = launch {
+                        broadcastFlow.collect { payload ->
+                            val reqId = payload["request_id"]?.jsonPrimitive?.contentOrNull
+                            Log.i(TAG, "Realtime broadcast detected incoming wallpaper: $reqId")
+                            if (reqId != null) {
+                                launch {
+                                    try {
+                                        WallpaperWorker.executeWallpaperRequest(applicationContext, reqId)
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Realtime broadcast apply failed for $reqId", e)
+                                    }
+                                }
+                            } else {
+                                checkForIncomingPendingWallpapers()
+                            }
+                        }
+                    }
+
+                    channel.subscribe(blockUntilSubscribed = true)
+                    Log.i(TAG, "Supabase Realtime broadcast subscribed (wallpaper_inbox_$userId)")
+
+                    // Ensure Postgres Changes runs independently so server replication settings never break Broadcast
+                    if (postgresRealtimeJob == null || postgresRealtimeJob?.isActive != true) {
+                        startPostgresChangesFallbackSubscription(userId)
+                    }
+
+                    // Catch up any request inserted right before subscription finished
+                    checkForIncomingPendingWallpapers()
+
+                    collectorJob.join()
+                } catch (e: Exception) {
+                    Log.d(TAG, "Realtime broadcast disconnected (${e.message}) — reconnecting soon")
+                } finally {
+                    val ch = channel
+                    if (ch != null) {
+                        try {
+                            val app = applicationContext as? WallShareApplication
+                            app?.container?.supabase?.realtime?.removeChannel(ch)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (realtimeChannel === ch) {
+                        realtimeChannel = null
+                    }
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    private fun startPostgresChangesFallbackSubscription(userId: String) {
+        postgresRealtimeJob?.cancel()
+        postgresRealtimeJob = serviceScope.launch {
+            while (isActive && vault.isLockActive()) {
+                var channel: RealtimeChannel? = null
+                try {
+                    val app = applicationContext as? WallShareApplication ?: break
+                    val supabase = app.container.supabase
+
+                    channel = supabase.channel("wallpaper_lock_$userId")
+                    postgresRealtimeChannel = channel
+
+                    val insertFlow = channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
+                        table = "wallpaper_requests"
+                        filter("receiver_id", FilterOperator.EQ, userId)
+                    }
+
+                    val collectorJob = launch {
+                        insertFlow.collect { action ->
+                            val reqId = action.record["id"]?.jsonPrimitive?.contentOrNull
+                            Log.i(TAG, "Realtime Postgres detected incoming wallpaper insert: $reqId")
+                            if (reqId != null) {
+                                launch {
+                                    try {
+                                        WallpaperWorker.executeWallpaperRequest(applicationContext, reqId)
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Realtime apply failed for $reqId", e)
+                                    }
+                                }
+                            } else {
+                                checkForIncomingPendingWallpapers()
+                            }
+                        }
+                    }
+
+                    channel.subscribe(blockUntilSubscribed = true)
+                    Log.i(TAG, "Supabase Realtime Postgres subscribed for wallpaper_requests (user=$userId)")
+                    collectorJob.join()
+                } catch (e: Exception) {
+                    Log.d(TAG, "Postgres Realtime fallback unavailable (${e.message})")
+                } finally {
+                    val ch = channel
+                    if (ch != null) {
+                        try {
+                            val app = applicationContext as? WallShareApplication
+                            app?.container?.supabase?.realtime?.removeChannel(ch)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (postgresRealtimeChannel === ch) {
+                        postgresRealtimeChannel = null
+                    }
+                }
+                delay(60_000L)
+            }
+        }
+    }
+
+    private fun stopRealtimeWallpaperSubscription() {
+        realtimeJob?.cancel()
+        realtimeJob = null
+        postgresRealtimeJob?.cancel()
+        postgresRealtimeJob = null
+        val channelsToRemove = listOfNotNull(realtimeChannel, postgresRealtimeChannel)
+        realtimeChannel = null
+        postgresRealtimeChannel = null
+        if (channelsToRemove.isNotEmpty()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val app = applicationContext as? WallShareApplication
+                channelsToRemove.forEach { ch ->
+                    try {
+                        app?.container?.supabase?.realtime?.removeChannel(ch)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -385,6 +648,40 @@ class WallpaperLockService : Service() {
         }
     }
 
+    private fun registerScreenWakeReceiver() {
+        screenWakeReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                Log.d(TAG, "Screen wake / unlock received (${intent?.action}) — checking wallpaper & pending updates")
+                checkWallpaperIntegrityOnStart()
+                checkForIncomingPendingWallpapers()
+            }
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenWakeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(screenWakeReceiver, filter)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register screen wake receiver", e)
+        }
+    }
+
+    private fun unregisterScreenWakeReceiver() {
+        screenWakeReceiver?.let {
+            try {
+                unregisterReceiver(it)
+                screenWakeReceiver = null
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to unregister screen wake receiver", e)
+            }
+        }
+    }
+
     // ─── Layer 3: Periodic Wallpaper ID Polling ────────────────────────────────
 
     private fun startWallpaperIdPolling() {
@@ -413,7 +710,7 @@ class WallpaperLockService : Service() {
 
     private fun pollWallpaperIds() {
         try {
-            if (isSelfUpdateActive() || isEnforcing) return
+            if (isSelfUpdateActive() || isEnforcing || isIncomingUpdateActive) return
 
             val curSysId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
             val curLockId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_LOCK)
@@ -440,9 +737,9 @@ class WallpaperLockService : Service() {
                 Log.w(TAG, "Polling detected wallpaper ID mismatch! sys(stored=$lastSysId, current=$curSysId) lock(stored=$lastLockId, current=$curLockId)")
                 enforceLockedWallpaper(whichChanged)
             } else {
-                // When wallpaper matches, periodically check for incoming wallpaper requests from friends (every 3 seconds)
+                // Periodic safety-net check for incoming wallpaper requests from friends (every 5 seconds while awake)
                 pendingCheckCounter++
-                if (pendingCheckCounter >= 3) {
+                if (pendingCheckCounter >= 5) {
                     pendingCheckCounter = 0
                     checkForIncomingPendingWallpapers()
                 }
@@ -458,15 +755,40 @@ class WallpaperLockService : Service() {
      * was dropped, delayed, or restricted by the OS when the app is closed.
      */
     private fun checkForIncomingPendingWallpapers() {
-        if (isSelfUpdateActive() || isEnforcing || isCheckingPendingWallpapers) return
+        if (isCheckingPendingWallpapers) return
         isCheckingPendingWallpapers = true
         serviceScope.launch {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "WallShare::LockPendingPoll"
+            )
             try {
+                wakeLock.acquire(25_000L)
                 val app = applicationContext as? WallShareApplication ?: return@launch
                 val container = app.container
-                val userId = container.supabase.auth.currentUserOrNull()?.id ?: return@launch
+                val userId = withTimeout(20_000L) {
+                    WallpaperWorker.ensureAuthenticatedSession(container.supabase)
+                }
+                if (userId == null) {
+                    Log.w(TAG, "Pending wallpaper poll skipped: no authenticated session")
+                    return@launch
+                }
 
-                val pendingRequests = container.wallpaperRepository.getPendingRequests()
+                val pendingRequests = try {
+                    withTimeout(10_000L) {
+                        container.wallpaperRepository.getPendingRequests()
+                    }
+                } catch (e: Exception) {
+                    // Retry once with forced token refresh in case JWT just expired
+                    withTimeout(20_000L) {
+                        WallpaperWorker.ensureAuthenticatedSession(container.supabase, forceRefresh = true)
+                    } ?: return@launch
+                    withTimeout(10_000L) {
+                        container.wallpaperRepository.getPendingRequests()
+                    }
+                }
+
                 if (pendingRequests.isNotEmpty()) {
                     Log.i(TAG, "Foreground service detected ${pendingRequests.size} pending wallpaper request(s) addressed to $userId")
                     for (request in pendingRequests) {
@@ -482,6 +804,9 @@ class WallpaperLockService : Service() {
                 // Network or session refresh errors in background polling are non-fatal
                 Log.d(TAG, "Periodic pending wallpaper check skipped (network/auth: ${e.message})")
             } finally {
+                if (wakeLock.isHeld) {
+                    wakeLock.release()
+                }
                 isCheckingPendingWallpapers = false
             }
         }
@@ -495,7 +820,7 @@ class WallpaperLockService : Service() {
         }
 
         // If WallShare is currently applying an incoming wallpaper from a friend or actively enforcing, allow it through
-        if (isSelfUpdateActive() || isEnforcing) {
+        if (isSelfUpdateActive() || isEnforcing || isIncomingUpdateActive) {
             Log.d(TAG, "Self-update or revert in progress ($triggerReason, which=$which) — ignoring")
             return
         }
@@ -533,7 +858,7 @@ class WallpaperLockService : Service() {
                     return@launch
                 }
 
-                if (isSelfUpdateActive()) {
+                if (isSelfUpdateActive() || isIncomingUpdateActive) {
                     Log.d(TAG, "Incoming friend update actively in progress — skipping revert")
                     return@launch
                 }
@@ -569,14 +894,22 @@ class WallpaperLockService : Service() {
                     var attempts = 0
                     var verified = false
 
+                    val identicalFile = if (
+                        homeFile != null && lockFile != null &&
+                        (homeFile.absolutePath == lockFile.absolutePath ||
+                            (homeFile.length() == lockFile.length() && homeFile.readBytes().contentEquals(lockFile.readBytes())))
+                    ) homeFile else null
+
                     while (attempts < 2 && !verified) {
+                        if (isSelfUpdateActive() || isIncomingUpdateActive) {
+                            Log.d(TAG, "Incoming friend update started during enforcement — aborting revert")
+                            break
+                        }
                         attempts++
 
-                        // If both screens need restoring and have identical file/length, restore in single atomic call!
-                        if (enforceHome && enforceLock && homeFile != null && lockFile != null &&
-                            (homeFile.absolutePath == lockFile.absolutePath || homeFile.length() == lockFile.length())
-                        ) {
-                            val bitmap = getOrDecodeHomeBitmap(homeFile)
+                        // If both screens need restoring and have identical content, restore in single atomic call!
+                        if (enforceHome && enforceLock && identicalFile != null) {
+                            val bitmap = getOrDecodeHomeBitmap(identicalFile)
                             if (bitmap != null) {
                                 val targets = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
                                 wallpaperManager.setBitmap(bitmap, null, true, targets)

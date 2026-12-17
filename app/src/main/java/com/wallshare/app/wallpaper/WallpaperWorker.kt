@@ -12,7 +12,14 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.wallshare.app.R
 import com.wallshare.app.WallShareApplication
+import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.auth
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private const val TAG = "WallpaperWorker"
 private const val WORKER_CHANNEL_ID = "wallshare_worker"
@@ -118,6 +125,99 @@ class WallpaperWorker(
         const val KEY_REQUEST_ID = "request_id"
         private const val PREFS_NOTIFICATIONS = "wallshare_notifications"
         private const val KEY_SHOWN_REQUEST_PREFIX = "notif_shown_"
+        private const val TOKEN_EXPIRY_BUFFER_MS = 90_000L
+
+        private val authMutex = Mutex()
+        private val executionMutex = Mutex()
+        private val backgroundPruneScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /**
+         * Ensures the Supabase auth session is initialized from disk and refreshed only when
+         * missing or near expiry, preventing unnecessary refresh-token network collisions.
+         * Returns the authenticated user ID, or null if no persisted session exists.
+         */
+        suspend fun ensureAuthenticatedSession(
+            supabase: SupabaseClient,
+            forceRefresh: Boolean = false
+        ): String? {
+            val auth = supabase.auth
+            if (auth.currentSessionOrNull() == null) {
+                try {
+                    kotlinx.coroutines.withTimeout(2_000L) {
+                        auth.awaitInitialization()
+                    }
+                } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                    Log.w(TAG, "auth.awaitInitialization() timed out — restoring session from storage")
+                }
+            }
+
+            return authMutex.withLock {
+                var currentSession = auth.currentSessionOrNull()
+                if (currentSession == null) {
+                    // Fallback to direct loadFromStorage / SessionManager when Auth is stuck in
+                    // Initializing or RefreshFailure while the device was backgrounded/dozing.
+                    try {
+                        auth.loadFromStorage(false)
+                        currentSession = auth.currentSessionOrNull()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "loadFromStorage fallback failed", e)
+                    }
+
+                    if (currentSession == null) {
+                        val savedSession = try {
+                            auth.sessionManager.loadSession()
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to read persisted session from SessionManager", e)
+                            null
+                        }
+                        if (savedSession != null) {
+                            val savedExpiresAtMs = savedSession.expiresAt.toEpochMilliseconds()
+                            val savedNeedsRefresh = forceRefresh ||
+                                savedExpiresAtMs <= (System.currentTimeMillis() + TOKEN_EXPIRY_BUFFER_MS)
+                            try {
+                                if (!savedNeedsRefresh) {
+                                    auth.importSession(savedSession, false)
+                                    currentSession = auth.currentSessionOrNull() ?: savedSession
+                                    Log.i(TAG, "Restored persisted Supabase session locally for ${currentSession.user?.id}")
+                                } else {
+                                    val refreshed = kotlinx.coroutines.withTimeout(15_000L) {
+                                        auth.refreshSession(savedSession.refreshToken)
+                                    }
+                                    auth.importSession(refreshed, false)
+                                    currentSession = auth.currentSessionOrNull() ?: refreshed
+                                    Log.i(TAG, "Refreshed & imported Supabase session from saved refresh token")
+                                }
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Direct session restore/refresh failed", e)
+                            }
+                        }
+                    }
+                }
+
+                val session = currentSession ?: return@withLock null
+                val expiresAtMs = session.expiresAt.toEpochMilliseconds()
+                val isExpiringSoon = expiresAtMs <= (System.currentTimeMillis() + TOKEN_EXPIRY_BUFFER_MS)
+                val shouldRefresh = forceRefresh ||
+                    auth.currentUserOrNull() == null ||
+                    isExpiringSoon
+
+                if (shouldRefresh) {
+                    try {
+                        kotlinx.coroutines.withTimeout(15_000L) {
+                            auth.refreshCurrentSession()
+                        }
+                    } catch (e: Exception) {
+                        val refreshed = kotlinx.coroutines.withTimeout(15_000L) {
+                            auth.refreshSession(session.refreshToken)
+                        }
+                        auth.importSession(refreshed, false)
+                    }
+                }
+                auth.currentUserOrNull()?.id
+                    ?: auth.currentSessionOrNull()?.user?.id
+                    ?: session.user?.id
+            }
+        }
 
         fun hasNotificationBeenShown(context: Context, requestId: String): Boolean {
             val prefs = context.getSharedPreferences(PREFS_NOTIFICATIONS, Context.MODE_PRIVATE)
@@ -145,63 +245,57 @@ class WallpaperWorker(
          * Core wallpaper execution routine. Can be invoked directly from background services
          * (like WallShareMessagingService on FCM push) or from WorkManager (WallpaperWorker).
          */
-        suspend fun executeWallpaperRequest(applicationContext: Context, requestId: String): Result {
-            val container = (applicationContext as WallShareApplication).container
-            val wallpaperRepository = container.wallpaperRepository
-            val auth = container.supabase.auth
+        suspend fun executeWallpaperRequest(applicationContext: Context, requestId: String): Result =
+            executionMutex.withLock {
+                val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE)
+                    as android.os.PowerManager
+                val execWakeLock = powerManager.newWakeLock(
+                    android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                    "WallShare::WallpaperExecution"
+                )
+                execWakeLock.acquire(60_000L)
+                try {
+                    val container = (applicationContext as WallShareApplication).container
+                    val wallpaperRepository = container.wallpaperRepository
 
-            // ── Robust auth initialization for cold wakeups ──
-        // awaitInitialization() can hang indefinitely in a cold background
-        // wakeup if the SDK's internal session-loading coroutine stalls
-        // (no UI lifecycle to drive it). Wrap in a timeout so the worker
-        // retries instead of hanging silently.
-        try {
-            kotlinx.coroutines.withTimeout(10_000L) {
-                auth.awaitInitialization()
-            }
-        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            Log.w(TAG, "awaitInitialization() timed out for request $requestId - retrying")
-            return Result.retry()
-        }
+                    // ── Robust auth initialization for cold wakeups ──
+                    val currentUserId = try {
+                        ensureAuthenticatedSession(container.supabase)
+                    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                        Log.w(TAG, "Auth initialization/refresh timed out for request $requestId - retrying")
+                        return@withLock Result.retry()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Token refresh failed for request $requestId", e)
+                        return@withLock Result.retry()
+                    }
 
-        // After init, check if a session actually exists on disk. If it does
-        // but the JWT has expired (which it will after the app has been killed
-        // for a while), explicitly refresh it.
-        val currentSession = auth.currentSessionOrNull()
-        if (currentSession != null) {
-            try {
-                kotlinx.coroutines.withTimeout(15_000L) {
-                    auth.refreshCurrentSession()
-                }
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                Log.w(TAG, "refreshCurrentSession() timed out for request $requestId - retrying")
-                return Result.retry()
-            } catch (e: Exception) {
-                Log.e(TAG, "Token refresh failed for request $requestId", e)
-                return Result.retry()
-            }
-        } else {
-            Log.e(TAG, "No persisted session found on disk for request $requestId")
-            return Result.failure()
-        }
+                    if (currentUserId == null) {
+                        Log.e(TAG, "No persisted session found for request $requestId")
+                        return@withLock Result.failure()
+                    }
 
-        val currentUserId = auth.currentUserOrNull()?.id
-        if (currentUserId == null) {
-            Log.w(TAG, "No signed-in user after refresh - retrying wallpaper request $requestId")
-            return Result.retry()
-        }
+                    val request = try {
+                        kotlinx.coroutines.withTimeout(15_000L) {
+                            wallpaperRepository.fetchActiveRequest(requestId, currentUserId)
+                        }
+                    } catch (firstError: Exception) {
+                        Log.w(TAG, "fetchActiveRequest failed for $requestId — refreshing token & retrying once", firstError)
+                        try {
+                            val refreshedUserId = ensureAuthenticatedSession(container.supabase, forceRefresh = true)
+                                ?: return@withLock Result.failure()
+                            kotlinx.coroutines.withTimeout(15_000L) {
+                                wallpaperRepository.fetchActiveRequest(requestId, refreshedUserId)
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed to fetch wallpaper request $requestId", e)
+                            return@withLock Result.retry()
+                        }
+                    }
 
-        val request = try {
-            wallpaperRepository.fetchActiveRequest(requestId, currentUserId)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to fetch wallpaper request $requestId", e)
-            return Result.retry()
-        }
-
-        if (request == null) {
-            Log.d(TAG, "Request $requestId is no longer active for this user - skipping")
-            return Result.success()
-        }
+                    if (request == null) {
+                        Log.d(TAG, "Request $requestId is no longer active for this user - skipping")
+                        return@withLock Result.success()
+                    }
 
         // Look up who sent this wallpaper so we can display their username in notifications
         val senderProfile = try {
@@ -246,14 +340,14 @@ class WallpaperWorker(
                 val processingResult = wallpaperRepository.updateStatus(requestId, "PROCESSING")
                 if (processingResult.isFailure) {
                     Log.w(TAG, "Could not mark skipped request $requestId as PROCESSING - retrying")
-                    return Result.retry()
+                    return@withLock Result.retry()
                 }
             }
 
             val completedResult = wallpaperRepository.updateStatus(requestId, "COMPLETED")
             if (completedResult.isFailure) {
                 Log.w(TAG, "Could not mark skipped request $requestId as COMPLETED - retrying")
-                return Result.retry()
+                return@withLock Result.retry()
             }
 
             // 2. Download and cache in local storage so it is available in History and Catch-up
@@ -328,7 +422,7 @@ class WallpaperWorker(
                 Log.d(TAG, "Skipped notification already shown for request $requestId - suppressing duplicate")
             }
 
-            return Result.success()
+            return@withLock Result.success()
         }
 
         // 2. Claim the request if it's new
@@ -336,18 +430,20 @@ class WallpaperWorker(
             val processingResult = wallpaperRepository.updateStatus(requestId, "PROCESSING")
             if (processingResult.isFailure) {
                 Log.w(TAG, "Could not mark request $requestId as PROCESSING - retrying")
-                return Result.retry()
+                return@withLock Result.retry()
             }
         } else if (request.status != "PROCESSING") {
-            return Result.success() // Defensive check
+            return@withLock Result.success() // Defensive check
         }
 
-        // 3. Download with retry logic
+        // 3. Download with retry logic and timeout so sleeping sockets cannot stall executionMutex
         val imageBytes = try {
-            wallpaperRepository.downloadImage(request.image_path)
+            kotlinx.coroutines.withTimeout(30_000L) {
+                wallpaperRepository.downloadImage(request.image_path)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to download image for request $requestId - retrying", e)
-            return Result.retry()
+            return@withLock Result.retry()
         }
 
         // Cache image locally so it is immediately accessible in Wallpaper History
@@ -370,95 +466,92 @@ class WallpaperWorker(
         if (bitmap == null) {
             Log.e(TAG, "Could not decode downloaded image for request $requestId")
             wallpaperRepository.updateStatus(requestId, "FAILED")
-            return Result.failure()
+            return@withLock Result.failure()
         }
 
-        // Pre-stage the incoming wallpaper in WallpaperLockService so that it immediately
-        // becomes the new locked wallpaper for the target screen(s) without the enforcer reverting it!
-        if (localCachedFile != null) {
-            com.wallshare.app.wallpaper.lock.WallpaperLockService.prepareForIncomingWallpaper(
-                applicationContext,
-                localCachedFile.absolutePath,
-                which
+        // Pre-stage and apply exclusively against WallpaperLockService so an active
+        // enforcer revert can never race and overwrite the new WallShare wallpaper.
+        val applyFailureResult: Result? = com.wallshare.app.wallpaper.lock.WallpaperLockService.runWithIncomingWallpaperLock {
+            if (localCachedFile != null) {
+                com.wallshare.app.wallpaper.lock.WallpaperLockService.prepareForIncomingWallpaper(
+                    applicationContext,
+                    localCachedFile.absolutePath,
+                    which
+                )
+            } else {
+                com.wallshare.app.wallpaper.lock.WallpaperLockService.prepareForIncomingWallpaperBitmap(
+                    applicationContext,
+                    bitmap,
+                    which
+                )
+            }
+
+            // 5. Apply Wallpaper
+            // Some devices/OEMs silently drop setBitmap() when the screen is off
+            // or the process is in the background. Acquiring a partial wake lock
+            // for the duration of the call ensures the CPU stays awake long enough
+            // for the wallpaper to actually be written to disk by the OS.
+            val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE)
+                as android.os.PowerManager
+            val wakeLock = powerManager.newWakeLock(
+                android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                "WallShare::WallpaperApply"
             )
-        } else {
-            com.wallshare.app.wallpaper.lock.WallpaperLockService.prepareForIncomingWallpaperBitmap(
-                applicationContext,
-                bitmap,
-                which
-            )
-        }
 
-        // 5. Apply Wallpaper
-        // Some devices/OEMs silently drop setBitmap() when the screen is off
-        // or the process is in the background. Acquiring a partial wake lock
-        // for the duration of the call ensures the CPU stays awake long enough
-        // for the wallpaper to actually be written to disk by the OS.
-        val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE)
-            as android.os.PowerManager
-        val wakeLock = powerManager.newWakeLock(
-            android.os.PowerManager.PARTIAL_WAKE_LOCK,
-            "WallShare::WallpaperApply"
-        )
+            try {
+                wakeLock.acquire(30_000L) // 30 second timeout safety net
 
-        try {
-            wakeLock.acquire(30_000L) // 30 second timeout safety net
+                val wallpaperManager = WallpaperManager.getInstance(applicationContext)
 
-            val wallpaperManager = WallpaperManager.getInstance(applicationContext)
-
-            // Retry up to 3 times with a short delay — some devices need a
-            // moment after a cold wake before the wallpaper service is ready.
-            var applied = false
-            for (attempt in 1..3) {
-                try {
-                    wallpaperManager.setBitmap(bitmap, null, true, which)
-                    applied = true
-                    break
-                } catch (e: Exception) {
-                    Log.w(TAG, "setBitmap attempt $attempt failed for request $requestId", e)
-                    if (attempt < 3) kotlinx.coroutines.delay(1000L * attempt)
+                // Retry up to 3 times with a short delay — some devices need a
+                // moment after a cold wake before the wallpaper service is ready.
+                var applied = false
+                for (attempt in 1..3) {
+                    try {
+                        wallpaperManager.setBitmap(bitmap, null, true, which)
+                        applied = true
+                        break
+                    } catch (e: Exception) {
+                        Log.w(TAG, "setBitmap attempt $attempt failed for request $requestId", e)
+                        if (attempt < 3) kotlinx.coroutines.delay(1000L * attempt)
+                    }
                 }
+
+                if (!applied) {
+                    Log.e(TAG, "All setBitmap attempts failed for request $requestId")
+                    wallpaperRepository.updateStatus(requestId, "FAILED")
+                    return@runWithIncomingWallpaperLock Result.failure()
+                }
+
+                // Sync with Forced Wallpaper Lock service so our own update is preserved & debounced
+                com.wallshare.app.wallpaper.lock.WallpaperLockService.notifySelfWallpaperApplied(
+                    applicationContext,
+                    localCachedFile?.absolutePath,
+                    which
+                )
+
+                // Mark wallpaper applied for target screen(s)
+                container.wallpaperPreferences.recordAppliedWallpaper(
+                    target = targetEnum,
+                    requestId = requestId
+                )
+                null
+            } finally {
+                if (wakeLock.isHeld) wakeLock.release()
             }
-
-            if (!applied) {
-                Log.e(TAG, "All setBitmap attempts failed for request $requestId")
-                wallpaperRepository.updateStatus(requestId, "FAILED")
-                return Result.failure()
-            }
-
-            // Sync with Forced Wallpaper Lock service so our own update is preserved & debounced
-            com.wallshare.app.wallpaper.lock.WallpaperLockService.notifySelfWallpaperApplied(
-                applicationContext,
-                localCachedFile?.absolutePath,
-                which
-            )
-
-            // Mark wallpaper applied for target screen(s)
-            container.wallpaperPreferences.recordAppliedWallpaper(
-                target = targetEnum,
-                requestId = requestId
-            )
-        } finally {
-            if (wakeLock.isHeld) wakeLock.release()
+        }
+        if (applyFailureResult != null) {
+            return@withLock applyFailureResult
         }
 
         // 6. Final Status Update
         val completedResult = wallpaperRepository.updateStatus(requestId, "COMPLETED")
         if (completedResult.isFailure) {
             Log.w(TAG, "Wallpaper applied but failed to mark request as COMPLETED - retrying")
-            return Result.retry()
+            return@withLock Result.retry()
         }
 
-        // 7. Auto-delete wallpapers older than 16 so Supabase Storage doesn't overflow,
-        // while preserving the user's latest 16 wallpapers in history!
-        try {
-            wallpaperRepository.pruneOldWallpapers(currentUserId, keepCount = WallpaperRepository.MAX_HISTORY_WALLPAPERS)
-            Log.d(TAG, "Pruned old wallpapers beyond latest ${WallpaperRepository.MAX_HISTORY_WALLPAPERS} for user $currentUserId")
-        } catch (e: Exception) {
-            Log.w(TAG, "Pruning old wallpapers failed (non-fatal)", e)
-        }
-
-        // 8. Post a user-visible notification confirming the wallpaper was applied (EXACTLY ONCE)
+        // 7. Post user-visible notification confirming the wallpaper was applied (EXACTLY ONCE)
         if (!hasNotificationBeenShown(applicationContext, requestId)) {
             try {
                 createResultChannel(applicationContext)
@@ -507,8 +600,26 @@ class WallpaperWorker(
             Log.d(TAG, "Result notification already shown for request $requestId - suppressing duplicate")
         }
 
-        Log.d(TAG, "Wallpaper request $requestId completed successfully")
-        return Result.success()
+        // 8. Prune old wallpapers in the background after notification/apply completes
+        // so slow cleanup never holds executionMutex or delays notification delivery.
+        backgroundPruneScope.launch {
+            try {
+                wallpaperRepository.pruneOldWallpapers(
+                    currentUserId,
+                    keepCount = WallpaperRepository.MAX_HISTORY_WALLPAPERS
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Background pruning old wallpapers failed (non-fatal)", e)
+            }
         }
+
+        Log.d(TAG, "Wallpaper request $requestId completed successfully")
+        return@withLock Result.success()
+                } finally {
+                    if (execWakeLock.isHeld) {
+                        execWakeLock.release()
+                    }
+                }
+            }
     }
 }

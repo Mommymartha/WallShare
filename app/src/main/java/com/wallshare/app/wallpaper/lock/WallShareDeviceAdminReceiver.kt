@@ -22,14 +22,14 @@ class WallShareDeviceAdminReceiver : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
         Log.i(TAG, "Device Admin enabled — uninstall & force-stop protection active")
-        val vault = WallpaperLockVault(context)
+        val vault = WallpaperLockVault.getInstance(context)
         vault.setDeviceAdminEnabled(true)
     }
 
     override fun onDisabled(context: Context, intent: Intent) {
         super.onDisabled(context, intent)
         Log.i(TAG, "Device Admin disabled — uninstall & force-stop protection removed")
-        val vault = WallpaperLockVault(context)
+        val vault = WallpaperLockVault.getInstance(context)
         vault.setDeviceAdminEnabled(false)
     }
 

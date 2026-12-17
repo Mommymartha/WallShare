@@ -2,15 +2,28 @@ package com.wallshare.app.wallpaper
 
 import android.content.Context
 import android.util.Log
+import com.wallshare.app.BuildConfig
 import com.wallshare.app.data.model.Profile
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.query.Order
+import io.github.jan.supabase.realtime.Realtime
+import io.github.jan.supabase.realtime.RealtimeChannel
+import io.github.jan.supabase.realtime.broadcast
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.realtime
 import io.github.jan.supabase.storage.storage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 
 private const val TAG = "WallpaperRepository"
@@ -65,9 +78,87 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
                     put("p_target", target.name)
                 },
             )
+            // Redundant best-effort push & Realtime Broadcast so the receiver wakes
+            // immediately even if the DB webhook is delayed or Postgres replication is off.
+            notifyReceiverPushAndRealtime(receiverId, requestId)
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private suspend fun notifyReceiverPushAndRealtime(receiverId: String, requestId: String) {
+        withTimeoutOrNull(4_500L) {
+            coroutineScope {
+                launch(Dispatchers.IO) {
+                    triggerEdgeFunctionPush(requestId)
+                }
+                launch(Dispatchers.IO) {
+                    broadcastNewWallpaper(receiverId, requestId)
+                }
+            }
+        }
+    }
+
+    private fun triggerEdgeFunctionPush(requestId: String) {
+        var connection: HttpURLConnection? = null
+        try {
+            val url = URL("${BuildConfig.SUPABASE_URL.trimEnd('/')}/functions/v1/send-wallpaper-push")
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", BuildConfig.SUPABASE_ANON_KEY)
+                setRequestProperty("Authorization", "Bearer ${BuildConfig.SUPABASE_ANON_KEY}")
+            }
+            val payload = """{"request_id":"$requestId"}"""
+            connection.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            Log.i(TAG, "send-wallpaper-push response ($code) for $requestId: $body")
+        } catch (e: Exception) {
+            Log.w(TAG, "Direct send-wallpaper-push call failed (non-fatal)", e)
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private suspend fun broadcastNewWallpaper(receiverId: String, requestId: String) {
+        val channelName = "wallpaper_inbox_$receiverId"
+        val existingChannel = supabase.realtime.subscriptions.values.firstOrNull {
+            it.topic == "realtime:$channelName" || it.topic == channelName
+        }
+        var createdChannel: RealtimeChannel? = null
+        try {
+            if (supabase.realtime.status.value != Realtime.Status.CONNECTED) {
+                supabase.realtime.connect()
+            }
+            val ch = existingChannel ?: supabase.channel(channelName).also { createdChannel = it }
+            if (existingChannel == null) {
+                ch.subscribe(blockUntilSubscribed = true)
+            }
+            ch.broadcast(
+                event = "new_wallpaper",
+                message = buildJsonObject {
+                    put("request_id", requestId)
+                },
+            )
+            Log.d(TAG, "Realtime broadcast sent for request $requestId -> $channelName")
+        } catch (e: Exception) {
+            Log.d(TAG, "Realtime broadcast failed (non-fatal): ${e.message}")
+        } finally {
+            if (createdChannel != null) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        supabase.realtime.removeChannel(createdChannel)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
         }
     }
 
@@ -262,33 +353,32 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
             }
 
             val toPrune = allRequests.drop(keepCount)
-            var prunedCount = 0
+            val storagePaths = toPrune.mapNotNull { it.image_path.takeIf { p -> p.isNotBlank() } }
+            val requestIds = toPrune.map { it.id }
 
-            for (req in toPrune) {
+            if (storagePaths.isNotEmpty()) {
                 try {
-                    // 1. Delete image from Supabase Storage
-                    if (req.image_path.isNotBlank()) {
-                        supabase.storage.from("wallpapers").delete(listOf(req.image_path))
-                    }
+                    supabase.storage.from("wallpapers").delete(storagePaths)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Storage deletion failed for ${req.image_path}", e)
-                }
-
-                try {
-                    // 2. Delete row from wallpaper_requests table
-                    supabase.postgrest.from("wallpaper_requests").delete {
-                        filter {
-                            eq("id", req.id)
-                        }
-                    }
-                    prunedCount++
-                } catch (e: Exception) {
-                    Log.w(TAG, "Database row deletion failed for ${req.id}", e)
+                    Log.w(TAG, "Batch storage deletion failed for ${storagePaths.size} item(s)", e)
                 }
             }
 
-            Log.d(TAG, "Successfully pruned $prunedCount old wallpaper(s) (kept latest $keepCount)")
-            Result.success(prunedCount)
+            if (requestIds.isNotEmpty()) {
+                try {
+                    supabase.postgrest.from("wallpaper_requests").delete {
+                        filter {
+                            isIn("id", requestIds)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Batch database row deletion failed for ${requestIds.size} item(s)", e)
+                    return Result.failure(e)
+                }
+            }
+
+            Log.d(TAG, "Successfully pruned ${requestIds.size} old wallpaper(s) (kept latest $keepCount)")
+            Result.success(requestIds.size)
         } catch (e: Exception) {
             Log.e(TAG, "Error pruning old wallpapers", e)
             Result.failure(e)

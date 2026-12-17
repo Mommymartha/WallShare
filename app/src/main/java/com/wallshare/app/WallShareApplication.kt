@@ -8,15 +8,32 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.wallshare.app.wallpaper.WallpaperPollWorker
+import com.wallshare.app.wallpaper.lock.WallpaperLockService
+import com.wallshare.app.wallpaper.lock.WallpaperLockVault
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import java.util.concurrent.TimeUnit
 
 class WallShareApplication : Application() {
     lateinit var container: AppContainer
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
         schedulePollWorker()
+        ensureWallpaperLockServiceRunning()
+    }
+
+    private fun ensureWallpaperLockServiceRunning() {
+        try {
+            if (WallpaperLockVault.getInstance(this).isLockActive() && !WallpaperLockService.isRunning()) {
+                WallpaperLockService.start(this)
+            }
+        } catch (e: Exception) {
+            Log.w("WallShareApp", "Could not restore WallpaperLockService on app init", e)
+        }
     }
 
     /**

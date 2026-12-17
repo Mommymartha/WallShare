@@ -1,6 +1,7 @@
 package com.wallshare.app.auth
 
 import android.content.Context
+import android.util.Log
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
@@ -114,7 +115,12 @@ class AuthRepository(
     }
 
     suspend fun signOut() {
-        supabase.auth.signOut()
+        try {
+            supabase.auth.signOut()
+        } catch (e: Exception) {
+            Log.w("AuthRepository", "Remote signOut failed; clearing local session", e)
+            supabase.auth.clearSession()
+        }
     }
 
     suspend fun signInWithUsername(username: String, password: String) {

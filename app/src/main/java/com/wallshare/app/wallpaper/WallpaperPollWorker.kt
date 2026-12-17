@@ -13,7 +13,6 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.wallshare.app.WallShareApplication
 import com.wallshare.app.wallpaper.WallpaperCatchupHelper
-import io.github.jan.supabase.auth.auth
 
 private const val TAG = "WallpaperPollWorker"
 
@@ -38,38 +37,18 @@ class WallpaperPollWorker(
         Log.d(TAG, "Polling for pending wallpaper requests...")
 
         val container = (applicationContext as WallShareApplication).container
-        val auth = container.supabase.auth
 
-        // Wait for Supabase to finish loading the persisted auth session.
-        // Wrap in a timeout — awaitInitialization() can hang in cold background
-        // wakeups if the SDK's internal coroutine scope stalls.
-        try {
-            kotlinx.coroutines.withTimeout(10_000L) {
-                auth.awaitInitialization()
-            }
+        val currentUserId = try {
+            WallpaperWorker.ensureAuthenticatedSession(container.supabase)
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            Log.w(TAG, "awaitInitialization() timed out — skipping this poll cycle")
+            Log.w(TAG, "Auth initialization/refresh timed out — skipping this poll cycle")
+            return Result.success()
+        } catch (e: Exception) {
+            Log.w(TAG, "Session refresh failed — token may be revoked", e)
             return Result.success()
         }
 
-        val currentSession = auth.currentSessionOrNull()
-        if (currentSession != null) {
-            try {
-                kotlinx.coroutines.withTimeout(15_000L) {
-                    auth.refreshCurrentSession()
-                }
-                Log.d(TAG, "Session refresh succeeded")
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                Log.w(TAG, "Session refresh timed out — skipping this poll cycle")
-                return Result.success()
-            } catch (e: Exception) {
-                Log.w(TAG, "Session refresh failed — token may be revoked", e)
-                return Result.success()
-            }
-        }
-
-        val currentUser = auth.currentUserOrNull()
-        if (currentUser == null) {
+        if (currentUserId == null) {
             Log.d(TAG, "No signed-in user — skipping poll")
             return Result.success()
         }

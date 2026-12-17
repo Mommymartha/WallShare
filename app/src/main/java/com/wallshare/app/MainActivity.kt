@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,6 +40,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,8 +75,10 @@ import com.wallshare.app.wallpaper.WallpaperCatchupHelper
 import com.wallshare.app.wallpaper.WallpaperHistoryViewModel
 import com.wallshare.app.wallpaper.WallpaperViewModel
 import com.wallshare.app.wallpaper.WallpaperWorker
+import com.wallshare.app.wallpaper.lock.WallpaperLockService
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import kotlinx.coroutines.launch
 
 /**
  * Thin host for the Compose UI. Routes between auth states only - all actual
@@ -188,34 +192,40 @@ private fun WallShareRoot() {
         is AuthState.SignedIn -> {
 
             // Runs once per signed-in user id (not on every recomposition).
-            // Covers the case where the FCM token was already minted before
-            // login, since onNewToken() only fires for a new token.
+            // Executed in appScope so minimizing the Activity does not cancel in-flight updates.
             LaunchedEffect(current.profile.id) {
-                container.deviceRepository.registerCurrentFcmToken()
-                    .onFailure { e ->
-                        Log.w(
-                            "WallShareRoot",
-                            "Device registration failed",
-                            e
-                        )
-                    }
-
-                // Startup/foreground reconciliation check
-                try {
-                    val pendingRequests = container.wallpaperRepository.getPendingRequests()
-                    for (request in pendingRequests) {
-                        Log.d("WallShareRoot", "Reconciling missed wallpaper request: ${request.id}")
-                        WallpaperWorker.executeWallpaperRequest(context.applicationContext, request.id)
-                    }
-                } catch (e: Exception) {
-                    Log.e("WallShareRoot", "Reconciliation check failed", e)
+                val app = context.applicationContext as WallShareApplication
+                if (container.wallpaperLockVault.isLockActive() && !WallpaperLockService.isRunning()) {
+                    WallpaperLockService.start(app)
                 }
 
-                // Catch-up any unapplied received wallpapers if auto-apply is enabled
-                try {
-                    WallpaperCatchupHelper.catchUpWallpapers(context.applicationContext)
-                } catch (e: Exception) {
-                    Log.w("WallShareRoot", "Catch-up check failed", e)
+                app.appScope.launch {
+                    container.deviceRepository.registerCurrentFcmToken()
+                        .onFailure { e ->
+                            Log.w(
+                                "WallShareRoot",
+                                "Device registration failed",
+                                e
+                            )
+                        }
+
+                    // Startup/foreground reconciliation check
+                    try {
+                        val pendingRequests = container.wallpaperRepository.getPendingRequests()
+                        for (request in pendingRequests) {
+                            Log.d("WallShareRoot", "Reconciling missed wallpaper request: ${request.id}")
+                            WallpaperWorker.executeWallpaperRequest(app, request.id)
+                        }
+                    } catch (e: Exception) {
+                        Log.e("WallShareRoot", "Reconciliation check failed", e)
+                    }
+
+                    // Catch-up any unapplied received wallpapers if auto-apply is enabled
+                    try {
+                        WallpaperCatchupHelper.catchUpWallpapers(app)
+                    } catch (e: Exception) {
+                        Log.w("WallShareRoot", "Catch-up check failed", e)
+                    }
                 }
             }
 
@@ -319,6 +329,9 @@ private fun SignedInHome(
     var showSettingsSheet by remember {
         mutableStateOf(false)
     }
+    var showSignOutDialog by remember {
+        mutableStateOf(false)
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().systemBarsPadding()
@@ -347,7 +360,7 @@ private fun SignedInHome(
                 )
             }
 
-            IconButton(onClick = onSignOut) {
+            IconButton(onClick = { showSignOutDialog = true }) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.Logout,
                     contentDescription = "Sign out",
@@ -486,6 +499,53 @@ private fun SignedInHome(
                 preferences = container.wallpaperPreferences,
                 lockVault = container.wallpaperLockVault,
                 onDismiss = { showSettingsSheet = false }
+            )
+        }
+
+        if (showSignOutDialog) {
+            AlertDialog(
+                onDismissRequest = { showSignOutDialog = false },
+                shape = RoundedCornerShape(24.dp),
+                containerColor = DarkSurface,
+                title = {
+                    Text(
+                        text = "Sign out?",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = if (username.isNotBlank()) {
+                            "Are you sure you want to sign out of @$username?"
+                        } else {
+                            "Are you sure you want to sign out?"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showSignOutDialog = false
+                            onSignOut()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ErrorRed),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Sign out", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showSignOutDialog = false },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                }
             )
         }
     }

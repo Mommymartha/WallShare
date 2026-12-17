@@ -48,16 +48,30 @@ data class LockedWallpapers(
  * If KeyStore encounters hardware or OEM incompatibility, it seamlessly falls back to
  * private SharedPreferences while retaining the salted SHA-256 PIN hashing security guarantee.
  */
-class WallpaperLockVault(private val context: Context) {
+class WallpaperLockVault(context: Context) {
+
+    private val appContext: Context = context.applicationContext
+    private val fileLock = Any()
+
+    companion object {
+        @Volatile
+        private var instance: WallpaperLockVault? = null
+
+        fun getInstance(context: Context): WallpaperLockVault {
+            return instance ?: synchronized(this) {
+                instance ?: WallpaperLockVault(context.applicationContext).also { instance = it }
+            }
+        }
+    }
 
     private val prefs: SharedPreferences by lazy {
         try {
-            val masterKey = MasterKey.Builder(context)
+            val masterKey = MasterKey.Builder(appContext)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
 
             EncryptedSharedPreferences.create(
-                context,
+                appContext,
                 PREFS_FILE,
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -65,7 +79,7 @@ class WallpaperLockVault(private val context: Context) {
             )
         } catch (e: Exception) {
             Log.w(TAG, "EncryptedSharedPreferences initialization failed, falling back to private prefs", e)
-            context.getSharedPreferences(PREFS_FALLBACK_FILE, Context.MODE_PRIVATE)
+            appContext.getSharedPreferences(PREFS_FALLBACK_FILE, Context.MODE_PRIVATE)
         }
     }
 
@@ -159,7 +173,7 @@ class WallpaperLockVault(private val context: Context) {
     }
 
     private fun getLockVaultDir(): File {
-        return File(context.filesDir, "lock_vault").apply {
+        return File(appContext.filesDir, "lock_vault").apply {
             if (!exists()) mkdirs()
         }
     }
@@ -205,7 +219,7 @@ class WallpaperLockVault(private val context: Context) {
     fun updateLockedWallpaper(
         sourceFile: File,
         which: Int = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
-    ): Boolean {
+    ): Boolean = synchronized(fileLock) {
         return try {
             if (!sourceFile.exists() || sourceFile.length() == 0L) return false
             var success = false
@@ -228,7 +242,7 @@ class WallpaperLockVault(private val context: Context) {
             }
 
             // If lock screen mirrors home (getWallpaperId(FLAG_LOCK) == -1), sync lock target as well
-            val wm = WallpaperManager.getInstance(context)
+            val wm = WallpaperManager.getInstance(appContext)
             val lockId = try { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) } catch (e: Exception) { -1 }
             if (lockId == -1 && (which and WallpaperManager.FLAG_SYSTEM) != 0) {
                 val targetFile = getLockedLockWallpaperFile()
@@ -251,7 +265,7 @@ class WallpaperLockVault(private val context: Context) {
     fun updateLockedWallpaperBitmap(
         bitmap: Bitmap,
         which: Int = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK
-    ): Boolean {
+    ): Boolean = synchronized(fileLock) {
         return try {
             var success = false
 
@@ -273,7 +287,7 @@ class WallpaperLockVault(private val context: Context) {
             }
 
             // If lock screen mirrors home (getWallpaperId(FLAG_LOCK) == -1), sync lock target as well
-            val wm = WallpaperManager.getInstance(context)
+            val wm = WallpaperManager.getInstance(appContext)
             val lockId = try { wm.getWallpaperId(WallpaperManager.FLAG_LOCK) } catch (e: Exception) { -1 }
             if (lockId == -1 && (which and WallpaperManager.FLAG_SYSTEM) != 0) {
                 val targetFile = getLockedLockWallpaperFile()
@@ -317,12 +331,27 @@ class WallpaperLockVault(private val context: Context) {
      * Ensures that locked wallpaper files are ready for BOTH Home and Lock screens.
      * Looks up screen-specific locked files, cached history, or captures live system/lock wallpapers.
      */
-    fun ensureLockedWallpapersReady(): LockedWallpapers {
+    fun ensureLockedWallpapersReady(forceRecaptureLive: Boolean = false): LockedWallpapers = synchronized(fileLock) {
         val homeTarget = getLockedHomeWallpaperFile()
         val lockTarget = getLockedLockWallpaperFile()
 
-        var homeReady = homeTarget.exists() && homeTarget.length() > 0L
-        var lockReady = lockTarget.exists() && lockTarget.length() > 0L
+        var homeReady = if (forceRecaptureLive) {
+            captureCurrentWallpaper(WallpaperManager.FLAG_SYSTEM, homeTarget)
+        } else {
+            homeTarget.exists() && homeTarget.length() > 0L
+        }
+        if (!homeReady && forceRecaptureLive) {
+            homeReady = homeTarget.exists() && homeTarget.length() > 0L
+        }
+
+        var lockReady = if (forceRecaptureLive) {
+            captureCurrentWallpaper(WallpaperManager.FLAG_LOCK, lockTarget)
+        } else {
+            lockTarget.exists() && lockTarget.length() > 0L
+        }
+        if (!lockReady && forceRecaptureLive) {
+            lockReady = lockTarget.exists() && lockTarget.length() > 0L
+        }
 
         // 1. If Home is not ready, check saved Home path or legacy files/cache
         if (!homeReady) {
@@ -337,7 +366,7 @@ class WallpaperLockVault(private val context: Context) {
                     homeReady = true
                 } else {
                     // Check internal wallpapers cache
-                    val wallpapersDir = File(context.filesDir, "wallpapers")
+                    val wallpapersDir = File(appContext.filesDir, "wallpapers")
                     val latestCached = wallpapersDir.listFiles()
                         ?.filter { it.isFile && it.length() > 0L }
                         ?.maxByOrNull { it.lastModified() }
@@ -382,17 +411,16 @@ class WallpaperLockVault(private val context: Context) {
             saveLatestLockWallpaperPath(lockTarget.absolutePath)
         }
 
-        // Seed current wallpaper IDs if not already saved, so enforcement
-        // and ID-polling work immediately even before receiving wallpapers from friends
+        // Seed current wallpaper IDs when missing or when freshly activating lock
         try {
-            val wm = WallpaperManager.getInstance(context)
-            if (getLastAppliedSystemId() == -1) {
+            val wm = WallpaperManager.getInstance(appContext)
+            if (forceRecaptureLive || getLastAppliedSystemId() == -1) {
                 val sysId = wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
                 if (sysId != -1) saveLastAppliedSystemId(sysId)
             }
-            if (getLastAppliedLockId() == -1) {
+            if (forceRecaptureLive || getLastAppliedLockId() == -1) {
                 val lockId = wm.getWallpaperId(WallpaperManager.FLAG_LOCK)
-                if (lockId != -1) saveLastAppliedLockId(lockId)
+                saveLastAppliedLockId(lockId)
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to seed wallpaper IDs during ensureLockedWallpapersReady", e)
@@ -406,7 +434,7 @@ class WallpaperLockVault(private val context: Context) {
 
     private fun captureCurrentWallpaper(which: Int, targetFile: File): Boolean {
         try {
-            val wm = WallpaperManager.getInstance(context)
+            val wm = WallpaperManager.getInstance(appContext)
             // Try getWallpaperFile first
             try {
                 val pfd: ParcelFileDescriptor? = wm.getWallpaperFile(which)
@@ -459,6 +487,13 @@ class WallpaperLockVault(private val context: Context) {
 
     fun getLastAppliedLockId(): Int = prefs.getInt("last_applied_lock_id", -1)
     fun saveLastAppliedLockId(id: Int) { prefs.edit().putInt("last_applied_lock_id", id).apply() }
+
+    fun clearLockedIds() {
+        prefs.edit()
+            .remove("last_applied_system_id")
+            .remove("last_applied_lock_id")
+            .apply()
+    }
 
     private fun generateSalt(): String {
         val random = SecureRandom()

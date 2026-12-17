@@ -10,12 +10,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import androidx.work.Constraints
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.wallshare.app.wallpaper.WallpaperWorker
+import com.wallshare.app.wallpaper.lock.WallpaperLockService
+import com.wallshare.app.wallpaper.lock.WallpaperLockVault
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OutOfQuotaPolicy
 
@@ -81,21 +84,43 @@ class WallShareMessagingService : FirebaseMessagingService() {
         )
         wakeLock.acquire(60_000L)
 
+        // If Wallpaper Lock is active and the service isn't running, restart it inside the
+        // high-priority FCM wake window (allowed on Android 12+).
+        try {
+            if (WallpaperLockVault.getInstance(applicationContext).isLockActive() &&
+                !WallpaperLockService.isRunning()
+            ) {
+                WallpaperLockService.start(applicationContext)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start WallpaperLockService from FCM", e)
+        }
+
         // 2. CRITICAL: onMessageReceived is executed on Firebase's dedicated worker thread.
         // We MUST run synchronously using runBlocking so that onMessageReceived does NOT return
-        // prematurely to Google Play Services. If onMessageReceived returns while a coroutine is
-        // running asynchronously, Google Play Services calls stopSelf(), destroying this service
-        // and killing the background download/wallpaper apply coroutine!
+        // prematurely to Google Play Services. Bound immediate execution to 12s so Play Services
+        // never kills us before we can enqueue the WorkManager fallback.
         try {
             runBlocking {
+                var needsWorkManagerFallback = false
                 try {
                     Log.i(TAG, "Starting synchronous background apply for request $requestId...")
-                    val result = WallpaperWorker.executeWallpaperRequest(applicationContext, requestId)
+                    val result = withTimeout(12_000L) {
+                        WallpaperWorker.executeWallpaperRequest(applicationContext, requestId)
+                    }
                     Log.i(TAG, "Synchronous background apply finished with result: $result")
+                    if (result == androidx.work.ListenableWorker.Result.retry()) {
+                        needsWorkManagerFallback = true
+                    }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Immediate apply encountered error; enqueuing WorkManager fallback", e)
+                    Log.e(TAG, "Immediate apply failed or timed out; enqueuing WorkManager fallback", e)
+                    needsWorkManagerFallback = true
+                }
+
+                if (needsWorkManagerFallback) {
                     val workRequest = OneTimeWorkRequestBuilder<WallpaperWorker>()
                         .setInputData(workDataOf(WallpaperWorker.KEY_REQUEST_ID to requestId))
+                        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                         .setConstraints(
                             Constraints.Builder()
                                 .setRequiredNetworkType(NetworkType.CONNECTED)

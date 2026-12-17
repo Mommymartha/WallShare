@@ -17,7 +17,21 @@ data class WallpaperRequestRow(
 
 enum class WallpaperTarget { HOME, LOCK, BOTH }
 
-/** Represents an entry in the user's wallpaper history with sender profile information */
+/** Per-recipient delivery status for a (possibly multi-friend) Sent wallpaper entry. */
+@Serializable
+data class SentRecipientStatus(
+    val receiverId: String,
+    val username: String? = null,
+    val displayName: String? = null,
+    val status: String,
+) {
+    val label: String
+        get() = username?.let { "@$it" }
+            ?: displayName?.takeIf { it.isNotBlank() }
+            ?: "Friend"
+}
+
+/** Represents an entry in the user's wallpaper history (received or sent) with peer profile info. */
 @Serializable
 data class WallpaperHistoryItem(
     val id: String,
@@ -29,5 +43,24 @@ data class WallpaperHistoryItem(
     val createdAt: String,
     val senderUsername: String? = null,
     val senderDisplayName: String? = null,
+    val receiverUsername: String? = null,
+    val receiverDisplayName: String? = null,
+    val isSent: Boolean = false,
     val localFilePath: String? = null,
-)
+    val recipients: List<SentRecipientStatus> = emptyList(),
+) {
+    val peerUsername: String?
+        get() = if (isSent) receiverUsername else senderUsername
+
+    val peerDisplayName: String?
+        get() = if (isSent) receiverDisplayName else senderDisplayName
+
+    val sentRecipientsCommaList: String
+        get() = if (recipients.isNotEmpty()) {
+            recipients.joinToString(", ") { it.label }
+        } else {
+            receiverUsername?.let { "@$it" }
+                ?: receiverDisplayName?.takeIf { it.isNotBlank() }
+                ?: "Friend"
+        }
+}

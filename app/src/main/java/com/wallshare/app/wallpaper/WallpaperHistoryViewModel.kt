@@ -21,17 +21,27 @@ import java.io.File
 
 private const val TAG = "WallpaperHistoryVM"
 
+enum class HistoryTab {
+    RECEIVED,
+    SENT,
+}
+
 data class WallpaperHistoryUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
-    val items: List<WallpaperHistoryItem> = emptyList(),
+    val selectedTab: HistoryTab = HistoryTab.RECEIVED,
+    val receivedItems: List<WallpaperHistoryItem> = emptyList(),
+    val sentItems: List<WallpaperHistoryItem> = emptyList(),
     val downloadingIds: Set<String> = emptySet(),
     val savedIds: Set<String> = emptySet(),
     val applyingIds: Set<String> = emptySet(),
     val previewItem: WallpaperHistoryItem? = null,
     val errorMessage: String? = null,
     val userMessage: String? = null,
-)
+) {
+    val items: List<WallpaperHistoryItem>
+        get() = if (selectedTab == HistoryTab.RECEIVED) receivedItems else sentItems
+}
 
 class WallpaperHistoryViewModel(
     application: Application,
@@ -49,6 +59,10 @@ class WallpaperHistoryViewModel(
         loadHistory(isRefresh = true)
     }
 
+    fun onTabSelected(tab: HistoryTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
     fun loadHistory(isRefresh: Boolean = false) {
         viewModelScope.launch {
             if (isRefresh) {
@@ -59,25 +73,53 @@ class WallpaperHistoryViewModel(
 
             try {
                 val context = getApplication<Application>()
-                val initialItems = withContext(Dispatchers.IO) {
-                    wallpaperRepository.getWallpaperHistory(
-                        context,
-                        limit = WallpaperRepository.MAX_HISTORY_WALLPAPERS.toLong()
-                    )
+                val (initialReceived, rawInitialSent) = withContext(Dispatchers.IO) {
+                    val receivedJob = async {
+                        wallpaperRepository.getWallpaperHistory(
+                            context,
+                            limit = WallpaperRepository.MAX_HISTORY_WALLPAPERS.toLong()
+                        )
+                    }
+                    val sentJob = async {
+                        wallpaperRepository.getSentWallpaperHistory(
+                            context,
+                            limit = WallpaperRepository.MAX_SENT_HISTORY_WALLPAPERS.toLong()
+                        )
+                    }
+                    receivedJob.await() to sentJob.await()
+                }
+
+                val initialGroupedSent = withContext(Dispatchers.IO) {
+                    wallpaperRepository.groupSentHistoryItems(context, rawInitialSent)
                 }
 
                 _uiState.update {
                     it.copy(
                         isLoading = false,
                         isRefreshing = false,
-                        items = initialItems,
+                        receivedItems = initialReceived,
+                        sentItems = initialGroupedSent,
                     )
                 }
 
-                // Concurrently download and cache any thumbnails not yet stored locally
-                val itemsNeedingCache = initialItems.filter { it.localFilePath == null }
+                // Download and cache missing thumbnails (for Sent groups, skip duplicate downloads
+                // if another entry in the same explicit batch already has a local cached file).
+                val sentItemsNeedingCache = initialGroupedSent
+                    .filter { it.localFilePath == null }
+                    .let { uncachedGroups ->
+                        val uncachedGroupIds = uncachedGroups.map { it.id }.toSet()
+                        rawInitialSent.filter { item ->
+                            item.localFilePath == null &&
+                                (wallpaperRepository.getSentBatchId(context, item.id) == null ||
+                                    item.id in uncachedGroupIds)
+                        }
+                    }
+
+                val itemsNeedingCache = (initialReceived.filter { it.localFilePath == null } + sentItemsNeedingCache)
+                    .distinctBy { it.id }
+
                 if (itemsNeedingCache.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
+                    val pathMap = withContext(Dispatchers.IO) {
                         itemsNeedingCache.map { item ->
                             async {
                                 val cachedFile = wallpaperRepository.downloadAndCacheWallpaper(
@@ -85,32 +127,43 @@ class WallpaperHistoryViewModel(
                                     item.id,
                                     item.imagePath
                                 )
-                                if (cachedFile != null) {
-                                    item.id to cachedFile.absolutePath
-                                } else {
-                                    null
-                                }
+                                cachedFile?.let { item.id to it.absolutePath }
                             }
-                        }.awaitAll().filterNotNull()
-                    }.let { resolvedPaths ->
-                        val pathMap = resolvedPaths.toMap()
+                        }.awaitAll().filterNotNull().toMap()
+                    }
+
+                    if (pathMap.isNotEmpty()) {
+                        val updatedRawSent = rawInitialSent.map { item ->
+                            pathMap[item.id]?.let { item.copy(localFilePath = it) } ?: item
+                        }
+                        val reGroupedSent = withContext(Dispatchers.IO) {
+                            wallpaperRepository.groupSentHistoryItems(context, updatedRawSent)
+                        }
                         _uiState.update { state ->
-                            val updatedItems = state.items.map { item ->
-                                if (pathMap.containsKey(item.id)) {
-                                    item.copy(localFilePath = pathMap[item.id])
-                                } else {
-                                    item
-                                }
-                            }
-                            state.copy(items = updatedItems)
+                            state.copy(
+                                receivedItems = state.receivedItems.map { item ->
+                                    pathMap[item.id]?.let { item.copy(localFilePath = it) } ?: item
+                                },
+                                sentItems = reGroupedSent,
+                                previewItem = state.previewItem?.let { currentPreview ->
+                                    if (currentPreview.isSent) {
+                                        reGroupedSent.firstOrNull { it.id == currentPreview.id }
+                                            ?: pathMap[currentPreview.id]?.let { currentPreview.copy(localFilePath = it) }
+                                            ?: currentPreview
+                                    } else {
+                                        pathMap[currentPreview.id]?.let { currentPreview.copy(localFilePath = it) }
+                                            ?: currentPreview
+                                    }
+                                },
+                            )
                         }
                     }
                 }
 
-                // Opportunistically prune old wallpapers beyond 16 in background to save Supabase space
+                // Opportunistically prune old received wallpapers beyond 16 in background to save Supabase space
                 withContext(Dispatchers.IO) {
                     try {
-                        val currentUserId = initialItems.firstOrNull()?.receiverId
+                        val currentUserId = initialReceived.firstOrNull()?.receiverId
                         if (currentUserId != null) {
                             wallpaperRepository.pruneOldWallpapers(
                                 currentUserId,

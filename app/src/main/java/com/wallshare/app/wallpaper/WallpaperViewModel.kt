@@ -114,6 +114,7 @@ class WallpaperViewModel(
                 val (bytes, extension) = readImageBytesAndExtension(context, uri)
 
                 // Dispatch wallpaper upload and request creation to all selected friends concurrently
+                val sendBatchId = java.util.UUID.randomUUID().toString()
                 val results = coroutineScope {
                     selectedFriendsList.map { friend ->
                         async {
@@ -122,6 +123,8 @@ class WallpaperViewModel(
                                 imageBytes = bytes,
                                 extension = extension,
                                 target = current.target,
+                                cacheContext = context.applicationContext,
+                                batchId = sendBatchId,
                             )
                         }
                     }.awaitAll()

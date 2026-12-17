@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -23,6 +25,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -32,6 +35,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.wallshare.app.ui.theme.*
+import com.wallshare.app.wallpaper.HistoryTab
 import com.wallshare.app.wallpaper.WallpaperHistoryItem
 import com.wallshare.app.wallpaper.WallpaperHistoryViewModel
 import com.wallshare.app.wallpaper.WallpaperTarget
@@ -77,46 +81,77 @@ fun WallpaperHistoryScreen(
             }
         },
         topBar = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Wallpaper History",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TextPrimary,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Your latest 16 received wallpapers",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary,
-                    )
-                }
-
-                IconButton(
-                    onClick = { viewModel.refresh() },
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
                     modifier = Modifier
-                        .size(40.dp)
-                        .background(DarkSurfaceVariant, CircleShape)
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (state.isRefreshing) {
-                        CircularProgressIndicator(
-                            color = AccentPrimary,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Wallpaper History",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold,
                         )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh",
-                            tint = AccentPrimary,
-                            modifier = Modifier.size(20.dp)
+                        Text(
+                            text = if (state.selectedTab == HistoryTab.RECEIVED) {
+                                "Your latest received wallpapers"
+                            } else {
+                                "Sent wallpapers & delivery status"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
                         )
                     }
+
+                    IconButton(
+                        onClick = { viewModel.refresh() },
+                        modifier = Modifier
+                            .size(40.dp)
+                            .background(DarkSurfaceVariant, CircleShape)
+                    ) {
+                        if (state.isRefreshing) {
+                            CircularProgressIndicator(
+                                color = AccentPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh",
+                                tint = AccentPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Received / Sent Tab Switcher
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(DarkSurface)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HistoryTabButton(
+                        label = "Received (${state.receivedItems.size})",
+                        selected = state.selectedTab == HistoryTab.RECEIVED,
+                        onClick = { viewModel.onTabSelected(HistoryTab.RECEIVED) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    HistoryTabButton(
+                        label = "Sent (${state.sentItems.size})",
+                        selected = state.selectedTab == HistoryTab.SENT,
+                        onClick = { viewModel.onTabSelected(HistoryTab.SENT) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         },
@@ -150,7 +185,10 @@ fun WallpaperHistoryScreen(
                 }
 
                 state.items.isEmpty() -> {
-                    EmptyHistoryView(onRefresh = { viewModel.refresh() })
+                    EmptyHistoryView(
+                        tab = state.selectedTab,
+                        onRefresh = { viewModel.refresh() }
+                    )
                 }
 
                 else -> {
@@ -234,7 +272,11 @@ private fun WallpaperHistoryCard(
             if (imageModel != null && imageModel.exists()) {
                 AsyncImage(
                     model = imageModel,
-                    contentDescription = "Wallpaper from @${item.senderUsername}",
+                    contentDescription = if (item.isSent) {
+                        "Wallpaper sent to @${item.peerUsername}"
+                    } else {
+                        "Wallpaper from @${item.peerUsername}"
+                    },
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                 )
@@ -317,18 +359,30 @@ private fun WallpaperHistoryCard(
                 )
             }
 
-            // Bottom Content: Sender info and action buttons
+            // Bottom Content: Peer info, delivery status (when sent), and action buttons
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .padding(10.dp)
             ) {
-                // Sender handle & name
+                if (item.isSent) {
+                    GroupedDeliveryStatusBadge(item = item)
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+
+                // Peer handle(s)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val avatarInitial = if (item.isSent) {
+                        (item.recipients.firstOrNull()?.username?.firstOrNull()
+                            ?: item.peerUsername?.firstOrNull()
+                            ?: 'T')
+                    } else {
+                        (item.peerUsername?.firstOrNull() ?: 'U')
+                    }
                     Box(
                         modifier = Modifier
                             .size(24.dp)
@@ -339,7 +393,7 @@ private fun WallpaperHistoryCard(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = (item.senderUsername?.firstOrNull() ?: 'U').uppercase(),
+                            text = avatarInitial.uppercase(),
                             color = Color.Black,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -348,13 +402,20 @@ private fun WallpaperHistoryCard(
 
                     Spacer(modifier = Modifier.width(6.dp))
 
+                    val handleLabel = if (item.isSent) {
+                        "To ${item.sentRecipientsCommaList}"
+                    } else {
+                        item.peerUsername?.let { "@$it" } ?: "Friend"
+                    }
+
                     Text(
-                        text = item.senderUsername?.let { "@$it" } ?: "Friend",
+                        text = handleLabel,
                         color = TextPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        maxLines = if (item.isSent) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
+                        lineHeight = 15.sp,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -436,7 +497,119 @@ private fun WallpaperHistoryCard(
 }
 
 @Composable
-private fun EmptyHistoryView(onRefresh: () -> Unit) {
+private fun HistoryTabButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) AccentPrimary else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) DarkBackground else TextSecondary,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun statusLabelAndColor(status: String): Pair<String, Color> {
+    return when (status.uppercase()) {
+        "COMPLETED" -> "Applied" to SuccessGreen
+        "PROCESSING" -> "Applying..." to AccentPrimary
+        "PENDING" -> "Sent" to AccentSecondary
+        "FAILED" -> "Failed" to ErrorRed
+        else -> status.lowercase().replaceFirstChar { it.uppercase() } to TextSecondary
+    }
+}
+
+@Composable
+private fun GroupedDeliveryStatusBadge(item: com.wallshare.app.wallpaper.WallpaperHistoryItem) {
+    val recipients = item.recipients
+    if (recipients.size <= 1) {
+        DeliveryStatusBadge(status = recipients.firstOrNull()?.status ?: item.status)
+        return
+    }
+
+    val total = recipients.size
+    val appliedCount = recipients.count { it.status.equals("COMPLETED", ignoreCase = true) }
+    val processingCount = recipients.count { it.status.equals("PROCESSING", ignoreCase = true) }
+    val pendingCount = recipients.count { it.status.equals("PENDING", ignoreCase = true) }
+    val failedCount = recipients.count { it.status.equals("FAILED", ignoreCase = true) }
+
+    val (label, badgeColor) = when {
+        appliedCount == total -> "Applied ($total/$total)" to SuccessGreen
+        appliedCount > 0 -> "$appliedCount/$total Applied" to SuccessGreen
+        processingCount > 0 -> "Applying ($processingCount/$total)" to AccentPrimary
+        pendingCount == total -> "Sent ($total)" to AccentSecondary
+        failedCount == total -> "Failed ($total)" to ErrorRed
+        else -> statusLabelAndColor(recipients.first().status).let { (lbl, col) -> "$lbl ($total)" to col }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+            .border(0.5.dp, badgeColor.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(badgeColor)
+        )
+        Text(
+            text = label,
+            color = badgeColor,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun DeliveryStatusBadge(status: String) {
+    val (label, badgeColor) = statusLabelAndColor(status)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+            .border(0.5.dp, badgeColor.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(badgeColor)
+        )
+        Text(
+            text = label,
+            color = badgeColor,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun EmptyHistoryView(
+    tab: HistoryTab,
+    onRefresh: () -> Unit
+) {
     Box(
         modifier = Modifier.fillMaxSize().padding(32.dp),
         contentAlignment = Alignment.Center
@@ -471,7 +644,11 @@ private fun EmptyHistoryView(onRefresh: () -> Unit) {
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "No Wallpapers Yet",
+                text = if (tab == HistoryTab.RECEIVED) {
+                    "No Received Wallpapers Yet"
+                } else {
+                    "No Sent Wallpapers Yet"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = TextPrimary,
                 fontWeight = FontWeight.Bold,
@@ -480,7 +657,11 @@ private fun EmptyHistoryView(onRefresh: () -> Unit) {
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = "When your friends send you wallpapers, your last 16 will appear here ready to view, re-apply, and download!",
+                text = if (tab == HistoryTab.RECEIVED) {
+                    "When your friends send you wallpapers, your last 16 will appear here ready to view, re-apply, and download!"
+                } else {
+                    "Wallpapers you send to friends (that haven't been pruned yet) will appear here with their live delivery status."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -529,7 +710,11 @@ private fun ApplyTargetDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Choose which screen to apply this wallpaper from @${item.senderUsername ?: "friend"}:",
+                    text = if (item.isSent) {
+                        "Choose which screen to apply this wallpaper sent to ${item.sentRecipientsCommaList}:"
+                    } else {
+                        "Choose which screen to apply this wallpaper from @${item.peerUsername ?: "friend"}:"
+                    },
                     color = TextSecondary,
                     fontSize = 14.sp
                 )
@@ -613,44 +798,115 @@ private fun WallpaperPreviewDialog(
                 )
             }
 
-            // Top Bar with Close button
-            Row(
+            // Top Bar with Close button & recipient details
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Black.copy(alpha = 0.85f),
+                                Color.Black.copy(alpha = 0.55f),
+                                Color.Transparent,
+                            )
+                        )
+                    )
                     .statusBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = item.senderUsername?.let { "@$it" } ?: "Wallpaper",
-                        color = TextPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp
-                    )
-                    Text(
-                        text = formatRelativeTime(item.createdAt),
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp)
+                    ) {
+                        Text(
+                            text = if (item.isSent) {
+                                "Sent to ${item.sentRecipientsCommaList}"
+                            } else {
+                                item.peerUsername?.let { "@$it" } ?: "Wallpaper"
+                            },
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            lineHeight = 20.sp
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = formatRelativeTime(item.createdAt),
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                            if (item.isSent) {
+                                GroupedDeliveryStatusBadge(item = item)
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .background(Color.Black.copy(alpha = 0.65f), CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = TextPrimary
+                        )
+                    }
                 }
 
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .background(Color.Black.copy(alpha = 0.65f), CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = TextPrimary
-                    )
+                if (item.isSent && item.recipients.size > 1) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 150.dp)
+                            .verticalScroll(rememberScrollState())
+                            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .border(0.5.dp, DarkSurfaceVariant, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        item.recipients.forEach { recipient ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = recipient.label,
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                DeliveryStatusBadge(status = recipient.status)
+                            }
+                        }
+                    }
                 }
             }
 
-            // Bottom Actions Bar (elevated well above navigation bar and bottom screen edge)
+            // Bottom Actions Bar (elevated cleanly above 3-button or gesture navigation bar)
+            val density = LocalDensity.current
+            val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+            val navBarClearance = if (navBottomPx > 0) {
+                with(density) { navBottomPx.toDp() }
+            } else {
+                56.dp
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -664,8 +920,7 @@ private fun WallpaperPreviewDialog(
                             )
                         )
                     )
-                    .navigationBarsPadding()
-                    .padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 56.dp)
+                    .padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = navBarClearance + 28.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

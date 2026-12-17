@@ -61,6 +61,8 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
         imageBytes: ByteArray,
         extension: String,
         target: WallpaperTarget,
+        cacheContext: Context? = null,
+        batchId: String? = null,
     ): Result<Unit> {
         return try {
             val senderId = currentUserId()
@@ -78,6 +80,15 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
                     put("p_target", target.name)
                 },
             )
+
+            // Cache sent wallpaper locally right away so Sent History thumbnails load immediately
+            if (cacheContext != null) {
+                WallpaperStorageHelper.saveToLocalCache(cacheContext, requestId, imageBytes)
+                if (batchId != null) {
+                    saveSentBatchId(cacheContext, requestId, batchId)
+                }
+            }
+
             // Redundant best-effort push & Realtime Broadcast so the receiver wakes
             // immediately even if the DB webhook is delayed or Postgres replication is off.
             notifyReceiverPushAndRealtime(receiverId, requestId)
@@ -268,7 +279,7 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
     }
 
     /**
-     * Fetches the user's wallpaper history (up to [limit] most recent received wallpapers).
+     * Fetches the user's received wallpaper history (all unpruned entries up to [limit]).
      * Enriches each item with sender profile details and checks for local cached files.
      */
     suspend fun getWallpaperHistory(
@@ -287,45 +298,204 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
                 }
                 .decodeList<WallpaperRequestRow>()
 
-            if (rows.isEmpty()) return emptyList()
+            buildHistoryItems(context, rows, isSent = false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch received wallpaper history", e)
+            emptyList()
+        }
+    }
 
-            // Batch fetch sender profiles to display usernames/avatars
-            val senderIds = rows.map { it.sender_id }.distinct()
-            val profiles = try {
-                supabase.postgrest.from("profiles")
-                    .select {
-                        filter {
-                            isIn("id", senderIds)
-                        }
+    /**
+     * Fetches all unpruned wallpapers sent by the current user (up to [limit]),
+     * enriched with receiver profile details and delivery status.
+     */
+    suspend fun getSentWallpaperHistory(
+        context: Context,
+        limit: Long = MAX_SENT_HISTORY_WALLPAPERS.toLong()
+    ): List<WallpaperHistoryItem> {
+        return try {
+            val senderId = currentUserId()
+            val rows = supabase.postgrest.from("wallpaper_requests")
+                .select {
+                    filter {
+                        eq("sender_id", senderId)
                     }
-                    .decodeList<Profile>()
-                    .associateBy { it.id }
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to batch fetch sender profiles", e)
-                emptyMap()
+                    order("created_at", order = Order.DESCENDING)
+                    limit(limit)
+                }
+                .decodeList<WallpaperRequestRow>()
+
+            buildHistoryItems(context, rows, isSent = true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch sent wallpaper history", e)
+            emptyList()
+        }
+    }
+
+    private suspend fun buildHistoryItems(
+        context: Context,
+        rows: List<WallpaperRequestRow>,
+        isSent: Boolean,
+    ): List<WallpaperHistoryItem> {
+        if (rows.isEmpty()) return emptyList()
+
+        val peerIds = rows.map { if (isSent) it.receiver_id else it.sender_id }.distinct()
+        val profiles = try {
+            supabase.postgrest.from("profiles")
+                .select {
+                    filter {
+                        isIn("id", peerIds)
+                    }
+                }
+                .decodeList<Profile>()
+                .associateBy { it.id }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to batch fetch peer profiles", e)
+            emptyMap()
+        }
+
+        return rows.map { row ->
+            val peerId = if (isSent) row.receiver_id else row.sender_id
+            val profile = profiles[peerId]
+            val localFile = WallpaperStorageHelper.getLocalWallpaperFile(context, row.id)
+            val localPath = if (localFile.exists() && localFile.length() > 0) localFile.absolutePath else null
+
+            WallpaperHistoryItem(
+                id = row.id,
+                senderId = row.sender_id,
+                receiverId = row.receiver_id,
+                imagePath = row.image_path,
+                target = row.target,
+                status = row.status,
+                createdAt = row.created_at,
+                senderUsername = if (!isSent) profile?.username else null,
+                senderDisplayName = if (!isSent) profile?.display_name else null,
+                receiverUsername = if (isSent) profile?.username else null,
+                receiverDisplayName = if (isSent) profile?.display_name else null,
+                isSent = isSent,
+                localFilePath = localPath,
+                recipients = if (isSent) {
+                    listOf(
+                        SentRecipientStatus(
+                            receiverId = row.receiver_id,
+                            username = profile?.username,
+                            displayName = profile?.display_name,
+                            status = row.status,
+                        )
+                    )
+                } else {
+                    emptyList()
+                },
+            )
+        }
+    }
+
+    private fun saveSentBatchId(context: Context, requestId: String, batchId: String) {
+        try {
+            val prefs = context.getSharedPreferences(PREFS_SEND_BATCHES, Context.MODE_PRIVATE)
+            prefs.edit().putString(requestId, batchId).apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not save send batch ID", e)
+        }
+    }
+
+    fun getSentBatchId(context: Context, requestId: String): String? {
+        return try {
+            context.getSharedPreferences(PREFS_SEND_BATCHES, Context.MODE_PRIVATE)
+                .getString(requestId, null)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Groups multi-recipient Sent rows belonging to the same send action into a single card,
+     * preserving per-recipient delivery status.
+     */
+    fun groupSentHistoryItems(
+        context: Context,
+        rawSentItems: List<WallpaperHistoryItem>,
+    ): List<WallpaperHistoryItem> {
+        if (rawSentItems.isEmpty()) return emptyList()
+
+        val batchPrefs = context.getSharedPreferences(PREFS_SEND_BATCHES, Context.MODE_PRIVATE)
+
+        class MutableSentGroup(
+            val batchId: String?,
+            val target: String,
+            val anchorTimestampMs: Long?,
+            var sha256: String?,
+            val items: MutableList<WallpaperHistoryItem>,
+            val receiverIds: MutableSet<String>,
+        )
+
+        val groups = mutableListOf<MutableSentGroup>()
+
+        for (item in rawSentItems) {
+            val itemBatchId = batchPrefs.getString(item.id, null)
+            val itemTimeMs = parseIsoTimestampMs(item.createdAt)
+            val itemHash = item.localFilePath
+                ?.let { File(it) }
+                ?.let { WallpaperStorageHelper.computeFileSha256(it) }
+
+            val matchingGroup = groups.firstOrNull { group ->
+                if (group.receiverIds.contains(item.receiverId)) return@firstOrNull false
+
+                if (itemBatchId != null || group.batchId != null) {
+                    itemBatchId != null && itemBatchId == group.batchId
+                } else {
+                    val sameTarget = group.target == item.target
+                    val closeInTime = group.anchorTimestampMs != null &&
+                        itemTimeMs != null &&
+                        kotlin.math.abs(group.anchorTimestampMs - itemTimeMs) <= LEGACY_BATCH_WINDOW_MS
+                    val hashCompatible = group.sha256 == null || itemHash == null || group.sha256 == itemHash
+                    sameTarget && closeInTime && hashCompatible
+                }
             }
 
-            rows.map { row ->
-                val profile = profiles[row.sender_id]
-                val localFile = WallpaperStorageHelper.getLocalWallpaperFile(context, row.id)
-                val localPath = if (localFile.exists() && localFile.length() > 0) localFile.absolutePath else null
-
-                WallpaperHistoryItem(
-                    id = row.id,
-                    senderId = row.sender_id,
-                    receiverId = row.receiver_id,
-                    imagePath = row.image_path,
-                    target = row.target,
-                    status = row.status,
-                    createdAt = row.created_at,
-                    senderUsername = profile?.username,
-                    senderDisplayName = profile?.display_name,
-                    localFilePath = localPath,
+            if (matchingGroup != null) {
+                matchingGroup.items.add(item)
+                matchingGroup.receiverIds.add(item.receiverId)
+                if (matchingGroup.sha256 == null && itemHash != null) {
+                    matchingGroup.sha256 = itemHash
+                }
+            } else {
+                groups.add(
+                    MutableSentGroup(
+                        batchId = itemBatchId,
+                        target = item.target,
+                        anchorTimestampMs = itemTimeMs,
+                        sha256 = itemHash,
+                        items = mutableListOf(item),
+                        receiverIds = mutableSetOf(item.receiverId),
+                    )
                 )
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to fetch wallpaper history", e)
-            emptyList()
+        }
+
+        return groups.map { group ->
+            val primary = group.items.first()
+            val cachedPath = group.items.firstNotNullOfOrNull { it.localFilePath }
+            val recipientStatuses = group.items.map { entry ->
+                SentRecipientStatus(
+                    receiverId = entry.receiverId,
+                    username = entry.receiverUsername,
+                    displayName = entry.receiverDisplayName,
+                    status = entry.status,
+                )
+            }
+            primary.copy(
+                localFilePath = cachedPath,
+                recipients = recipientStatuses,
+            )
+        }
+    }
+
+    private fun parseIsoTimestampMs(iso: String): Long? {
+        return try {
+            java.time.OffsetDateTime.parse(iso).toInstant().toEpochMilli()
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -387,5 +557,8 @@ class WallpaperRepository(private val supabase: SupabaseClient) {
 
     companion object {
         const val MAX_HISTORY_WALLPAPERS = 16
+        const val MAX_SENT_HISTORY_WALLPAPERS = 50
+        private const val PREFS_SEND_BATCHES = "wallshare_send_batches"
+        private const val LEGACY_BATCH_WINDOW_MS = 20_000L
     }
 }

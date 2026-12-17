@@ -10,7 +10,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 
 private const val TAG = "WallpaperStorageHelper"
 
@@ -22,6 +24,25 @@ object WallpaperStorageHelper {
             if (!exists()) mkdirs()
         }
         return File(dir, "$requestId.jpg")
+    }
+
+    /** Computes SHA-256 hex digest of a cached file for deduplicating multi-recipient sends. */
+    fun computeFileSha256(file: File): String? {
+        return try {
+            if (!file.exists() || file.length() == 0L) return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(8192)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     /** Saves image bytes to app-internal local storage for fast loading in History */
